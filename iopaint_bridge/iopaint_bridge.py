@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-# Version: 1.9.2
+# Version: 1.9.3
 #
 # IOPaint Bridge - a GIMP 3 plug-in that sends the current selection to a
 # locally running IOPaint server (LaMa etc.) and inserts the result as a
@@ -63,7 +63,7 @@ except Exception:  # pragma: no cover - outside GIMP there is no typelib
     GObject = None
 
 PLUGIN_ID = "iopaint-bridge"
-PLUGIN_VERSION = "1.9.2"
+PLUGIN_VERSION = "1.9.3"
 PROC_ERASE = "plug-in-iopaint-bridge-erase"
 PROC_STOP = "plug-in-iopaint-bridge-stop-server"
 
@@ -876,6 +876,7 @@ if GIMP_AVAILABLE:
     def erase_run(procedure, run_mode, image, drawables, config, data):
         temp_files = []
         warnings = []
+        profile_log = []
         context_pushed = False
         undo_open = False
         saved_sel = None
@@ -1013,15 +1014,37 @@ if GIMP_AVAILABLE:
             # file the image was opened from (e.g. the camera
             # JPEG). If neither exists, warn -- a silent no-op here
             # is what made the v1.8.x tone hunt take so long.
-            if not transplant_png_profile(path_in, path_out):
+            profile_log.append(
+                "result format: %s"
+                % ("PNG" if result_bytes[:8] == b"\x89PNG\r\n\x1a\n"
+                   else "NOT PNG (first bytes %s)"
+                   % result_bytes[:8].hex()))
+            if transplant_png_profile(path_in, path_out):
+                profile_log.append(
+                    "profile: transplanted from the exported PNG")
+            else:
                 icc = None
+                src_path = None
                 try:
                     gio_src = image.get_file()
                     if gio_src is not None:
-                        icc = extract_icc_from_file(gio_src.get_path())
-                except Exception:
-                    icc = None
-                if icc is None or not stamp_png_with_icc(path_out, icc):
+                        src_path = gio_src.get_path()
+                        icc = extract_icc_from_file(src_path)
+                except Exception as e:
+                    profile_log.append(
+                        "profile: source lookup error: %s" % e)
+                profile_log.append(
+                    "profile: exported PNG has none; source file: %s; "
+                    "ICC extracted: %s"
+                    % (src_path,
+                       "no" if icc is None
+                       else "yes (%d bytes)" % len(icc)))
+                stamped = False
+                if icc is not None:
+                    stamped = stamp_png_with_icc(path_out, icc)
+                    profile_log.append(
+                        "profile: stamp result: %s" % stamped)
+                if not stamped:
                     warnings.append(
                         "no ICC profile found; result colors may shift")
 
@@ -1137,6 +1160,16 @@ if GIMP_AVAILABLE:
                         "input.png": locals().get("path_in"),
                         "mask.png": locals().get("path_mask"),
                         "result.png": locals().get("path_out")})
+                    try:
+                        with open(os.path.join(dbg_dir, "debug.txt"),
+                                  "w", encoding="utf-8") as f:
+                            f.write("IOPaint Bridge %s\n" % PLUGIN_VERSION)
+                            log = locals().get("profile_log") or []
+                            f.write("\n".join(log) if log
+                                    else "(no profile log)")
+                            f.write("\n")
+                    except Exception:
+                        pass
                 except Exception:
                     pass
             for p in temp_files:
