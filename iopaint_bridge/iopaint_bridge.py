@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-# Version: 1.6.0
+# Version: 1.6.1
 #
 # IOPaint Bridge - a GIMP 3 plug-in that sends the current selection to a
 # locally running IOPaint server (LaMa etc.) and inserts the result as a
@@ -61,7 +61,7 @@ except Exception:  # pragma: no cover - outside GIMP there is no typelib
     GObject = None
 
 PLUGIN_ID = "iopaint-bridge"
-PLUGIN_VERSION = "1.6.0"
+PLUGIN_VERSION = "1.6.1"
 PROC_ERASE = "plug-in-iopaint-bridge-erase"
 PROC_STOP = "plug-in-iopaint-bridge-stop-server"
 
@@ -503,6 +503,13 @@ if GIMP_AVAILABLE:
                 return None
             grown = selection_save(image)
             selection_none(image)
+            # Saving a selection makes the new channel the selected
+            # channel in GIMP; drop that right away so it cannot end
+            # up as the active drawable.
+            try:
+                image.set_selected_channels([])
+            except Exception:
+                pass
             return grown
         except Exception:
             return None
@@ -694,14 +701,6 @@ if GIMP_AVAILABLE:
                                     feather_px=mask_feather)
                 if result_opacity < 100:
                     set_layer_opacity(layer, result_opacity)
-            if new_layers:
-                # Make sure the result layer (not its mask) is the
-                # active drawable when the plug-in finishes.
-                try:
-                    image.set_selected_layers(list(new_layers))
-                except Exception:
-                    pass
-
             if keep_mask and saved_sel is not None and image.is_valid():
                 # Restore the selection from the kept mask channel so
                 # the same area can be re-run or adjusted right away.
@@ -709,6 +708,35 @@ if GIMP_AVAILABLE:
                     selection_load(image, saved_sel)
                 except Exception:
                     pass
+
+            # The grown mask channel has served its purpose; remove
+            # it BEFORE restoring the active drawable below, so its
+            # removal cannot disturb the final state.
+            if grown_channel is not None:
+                try:
+                    image.remove_channel(grown_channel)
+                except Exception:
+                    pass
+                grown_channel = None
+
+            if new_layers:
+                # Make sure the result layer (not its mask, and not
+                # any channel) is the active drawable when the plug-in
+                # finishes; otherwise RGB-only plug-ins -- including
+                # this one -- stay greyed out for the next run.
+                try:
+                    image.set_selected_channels([])
+                except Exception:
+                    pass
+                try:
+                    image.set_selected_layers(list(new_layers))
+                except Exception:
+                    pass
+                for layer in new_layers:
+                    try:
+                        layer.set_edit_mask(False)
+                    except Exception:
+                        pass
 
             if stop_after and started_pid is not None:
                 stop_server()
