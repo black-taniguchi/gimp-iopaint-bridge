@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-# Version: 1.6.1
+# Version: 1.6.2
 #
 # IOPaint Bridge - a GIMP 3 plug-in that sends the current selection to a
 # locally running IOPaint server (LaMa etc.) and inserts the result as a
@@ -61,7 +61,7 @@ except Exception:  # pragma: no cover - outside GIMP there is no typelib
     GObject = None
 
 PLUGIN_ID = "iopaint-bridge"
-PLUGIN_VERSION = "1.6.1"
+PLUGIN_VERSION = "1.6.2"
 PROC_ERASE = "plug-in-iopaint-bridge-erase"
 PROC_STOP = "plug-in-iopaint-bridge-stop-server"
 
@@ -491,28 +491,54 @@ if GIMP_AVAILABLE:
         if mask is not None:
             blur_drawable(mask, px, "IOPaint Bridge feather")
 
-    def grow_channel(image, channel, px):
-        """Return a new channel holding the given channel's selection
-        grown by px pixels, or None on failure."""
+    def add_result_mask_grown(image, layer, channel, grow_px,
+                              feather_px=0):
+        """Like add_result_mask, but the mask is taken from the erase
+        selection grown by grow_px, via a selection-based layer mask
+        so that no extra channel is ever created (a saved channel can
+        end up as the active drawable and grey out RGB plug-ins).
+        Returns True on success."""
         try:
+            add_type = None
+            for name in ("SELECTION", "FROM_SELECTION"):
+                add_type = getattr(Gimp.AddMaskType, name, None)
+                if add_type is not None:
+                    break
+            if add_type is None:
+                return False
             selection_load(image, channel)
             try:
-                Gimp.Selection.grow(image, px)
+                Gimp.Selection.grow(image, grow_px)
             except Exception:
                 selection_none(image)
-                return None
-            grown = selection_save(image)
+                return False
+            mask = None
+            for make in (
+                lambda: layer.create_mask(add_type),
+                lambda: image.create_mask(layer, add_type, None),
+            ):
+                try:
+                    mask = make()
+                except Exception:
+                    mask = None
+                if mask is not None:
+                    break
             selection_none(image)
-            # Saving a selection makes the new channel the selected
-            # channel in GIMP; drop that right away so it cannot end
-            # up as the active drawable.
+            if mask is None:
+                return False
             try:
-                image.set_selected_channels([])
+                layer.add_mask(mask)
+            except Exception:
+                return False
+            if feather_px and feather_px > 0:
+                feather_result_mask(layer, feather_px)
+            try:
+                layer.set_edit_mask(False)
             except Exception:
                 pass
-            return grown
+            return True
         except Exception:
-            return None
+            return False
 
     def add_result_mask(image, layer, channel, feather_px=0):
         """Give the result layer a layer mask built from the erase mask
@@ -552,7 +578,6 @@ if GIMP_AVAILABLE:
         context_pushed = False
         undo_open = False
         saved_sel = None
-        grown_channel = None
         temp_mask_layer = None
         try:
             if len(drawables) != 1:
@@ -677,27 +702,27 @@ if GIMP_AVAILABLE:
 
             # --- Insert the result as a new layer -------------------------
             Gimp.progress_set_text("IOPaint Bridge: inserting result...")
-            mask_channel = saved_sel
-            if finish_blur and finish_blur > 0 and saved_sel is not None:
-                # Finish blur: the layer mask is built from a grown
-                # copy of the erase mask, and the result layer itself
-                # is blurred by the same amount, so the flat fill and
-                # the real surroundings mix inside the layer across
-                # the whole band, not just at its edge.
-                grown_channel = grow_channel(
-                    image, saved_sel, finish_blur)
-                if grown_channel is not None:
-                    mask_channel = grown_channel
             new_layers = Gimp.file_load_layers(
                 Gimp.RunMode.NONINTERACTIVE, image, file_out)
             for layer in new_layers:
                 insert_layer(image, layer, None, 0)
                 layer.set_name("IOPaint Bridge Result (%s)" % model)
                 if finish_blur and finish_blur > 0:
+                    # Finish blur: blur the result layer itself, and
+                    # build its layer mask from the erase selection
+                    # grown by the same amount, so the flat fill and
+                    # the real surroundings mix inside the layer
+                    # across the whole band, not just at its edge.
                     blur_drawable(layer, finish_blur,
                                   "IOPaint Bridge finish blur")
-                if mask_channel is not None:
-                    add_result_mask(image, layer, mask_channel,
+                masked = False
+                if (finish_blur and finish_blur > 0
+                        and saved_sel is not None):
+                    masked = add_result_mask_grown(
+                        image, layer, saved_sel, finish_blur,
+                        feather_px=mask_feather)
+                if not masked and saved_sel is not None:
+                    add_result_mask(image, layer, saved_sel,
                                     feather_px=mask_feather)
                 if result_opacity < 100:
                     set_layer_opacity(layer, result_opacity)
@@ -709,25 +734,11 @@ if GIMP_AVAILABLE:
                 except Exception:
                     pass
 
-            # The grown mask channel has served its purpose; remove
-            # it BEFORE restoring the active drawable below, so its
-            # removal cannot disturb the final state.
-            if grown_channel is not None:
-                try:
-                    image.remove_channel(grown_channel)
-                except Exception:
-                    pass
-                grown_channel = None
-
             if new_layers:
-                # Make sure the result layer (not its mask, and not
-                # any channel) is the active drawable when the plug-in
-                # finishes; otherwise RGB-only plug-ins -- including
-                # this one -- stay greyed out for the next run.
-                try:
-                    image.set_selected_channels([])
-                except Exception:
-                    pass
+                # Make sure the result layer (not its mask) is the
+                # active drawable when the plug-in finishes;
+                # otherwise RGB-only plug-ins -- including this one
+                # -- stay greyed out for the next run.
                 try:
                     image.set_selected_layers(list(new_layers))
                 except Exception:
@@ -750,12 +761,6 @@ if GIMP_AVAILABLE:
             return procedure.new_return_values(
                 Gimp.PDBStatusType.EXECUTION_ERROR, GLib.Error())
         finally:
-            if grown_channel is not None:
-                try:
-                    if image.is_valid():
-                        image.remove_channel(grown_channel)
-                except Exception:
-                    pass
             if saved_sel is not None:
                 try:
                     if image.is_valid():
