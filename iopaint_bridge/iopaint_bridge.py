@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-# Version: 1.9.6
+# Version: 1.9.7
 #
 # IOPaint Bridge - a GIMP 3 plug-in that sends the current selection to a
 # locally running IOPaint server (LaMa etc.) and inserts the result as a
@@ -63,7 +63,7 @@ except Exception:  # pragma: no cover - outside GIMP there is no typelib
     GObject = None
 
 PLUGIN_ID = "iopaint-bridge"
-PLUGIN_VERSION = "1.9.6"
+PLUGIN_VERSION = "1.9.7"
 PROC_ERASE = "plug-in-iopaint-bridge-erase"
 PROC_STOP = "plug-in-iopaint-bridge-stop-server"
 
@@ -603,28 +603,49 @@ def stamp_png_with_icc(dst_path, icc_bytes):
         return False
 
 
-def _parasite_bytes(par):
-    """Best-effort extraction of a GimpParasite's data as bytes.
-    The GI binding may hand back bytes, a GLib.Bytes, or a list of
-    ints depending on version; accept all of them."""
-    try:
-        data = par.get_data()
-    except Exception:
-        return b""
+def coerce_to_bytes(data):
+    """Normalize whatever a GI binding hands back for a byte blob
+    (bytes, bytearray, a GLib.Bytes, or a list/tuple of ints) to
+    bytes. Returns b"" when the shape is unrecognized."""
     if data is None:
         return b""
     if isinstance(data, (bytes, bytearray)):
         return bytes(data)
+    if isinstance(data, (list, tuple)):
+        try:
+            return bytes(int(x) & 0xFF for x in data)
+        except Exception:
+            return b""
     try:
         inner = data.get_data()
-        if isinstance(inner, (bytes, bytearray)):
-            return bytes(inner)
-    except Exception:
-        pass
-    try:
-        return bytes(bytearray(data))
     except Exception:
         return b""
+    if inner is data:
+        return b""
+    return coerce_to_bytes(inner)
+
+
+def _call_bytes(getter):
+    """Call a GI byte-blob getter and coerce the result to bytes,
+    retrying once on an empty result: on GIMP 3.2.8 the first
+    GimpParasite.get_data() call on a fresh object yielded
+    nothing while the second returned the full byte list, so a
+    single call cannot be trusted."""
+    for _attempt in range(2):
+        try:
+            raw = getter()
+        except Exception:
+            raw = None
+        data = coerce_to_bytes(raw)
+        if data:
+            return data
+    return b""
+
+
+def _parasite_bytes(par):
+    """The parasite's data as bytes (with the first-call retry
+    described in _call_bytes)."""
+    return _call_bytes(par.get_data)
 
 
 def probe_image_parasites(image, log):
@@ -1136,22 +1157,41 @@ if GIMP_AVAILABLE:
                    else "NOT PNG (first bytes %s)"
                    % result_bytes[:8].hex()))
             stamped = False
-            # (a) The image's own embedded profile data (the
-            # "icc-profile" parasite): the profile itself, in
-            # GIMP's hands, not a copy that had to survive an
-            # export or a file association.
-            par_icc = probe_image_parasites(image, profile_log)
+            # (a) The image's ColorProfile object: get_icc_profile
+            # is the official route to the profile's raw bytes.
+            prof_icc = b""
+            try:
+                prof_obj = image.get_color_profile()
+            except Exception:
+                prof_obj = None
+            if prof_obj is not None:
+                prof_icc = _call_bytes(prof_obj.get_icc_profile)
+                profile_log.append(
+                    "profile object ICC: %s"
+                    % ("none" if not prof_icc else
+                       "%d bytes, ICC-like: %s"
+                       % (len(prof_icc), looks_like_icc(prof_icc))))
+            if prof_icc and looks_like_icc(prof_icc):
+                stamped = stamp_png_with_icc(path_out, prof_icc)
+                profile_log.append(
+                    "profile: stamp from profile object: %s" % stamped)
+            # (b) The image's own embedded profile data (the
+            # "icc-profile" parasite): the same profile, held as
+            # raw bytes in the image's parasite list.
+            par_icc = None
+            if not stamped:
+                par_icc = probe_image_parasites(image, profile_log)
             probe_profile_object(image, profile_log)
             if par_icc is not None:
                 stamped = stamp_png_with_icc(path_out, par_icc)
                 profile_log.append(
                     "profile: stamp from image parasite: %s" % stamped)
-            # (b) The exported PNG's own profile, if it has one.
+            # (c) The exported PNG's own profile, if it has one.
             if not stamped and transplant_png_profile(path_in, path_out):
                 stamped = True
                 profile_log.append(
                     "profile: transplanted from the exported PNG")
-            # (c) The profile of the file the image is currently
+            # (d) The profile of the file the image is currently
             # associated with (an export may have re-pointed it
             # away from the camera original).
             if not stamped:
@@ -1190,14 +1230,21 @@ if GIMP_AVAILABLE:
             # (measured: red +13 levels, saturation -0.05).
             try:
                 img_profile = image.get_color_profile()
-                if (img_profile is not None
-                        and not img_profile.is_rgb_srgb()):
+                is_srgb = None
+                if img_profile is not None:
+                    try:
+                        is_srgb = img_profile.is_equal(
+                            Gimp.ColorProfile.new_rgb_srgb())
+                    except Exception:
+                        is_srgb = None
+                if is_srgb is False:
                     profile_log.append("image profile: not sRGB")
                     warnings.append(
                         "image is not sRGB; IOPaint colors may shift "
                         "(convert a duplicate to sRGB -- see README)")
                 else:
-                    profile_log.append("image profile: sRGB or none")
+                    profile_log.append(
+                        "image profile: sRGB or undetermined")
             except Exception as e:
                 profile_log.append(
                     "image profile check failed: %s" % e)

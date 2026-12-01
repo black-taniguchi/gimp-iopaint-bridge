@@ -241,6 +241,36 @@ check("icc shape: too short rejected",
       ib.looks_like_icc(b"\x00\x00\x02\x18") is False)
 check("icc shape: None rejected", ib.looks_like_icc(None) is False)
 
+# 13. GI byte-blob coercion and the first-call retry: bindings
+# hand back lists of ints, GLib.Bytes-like objects, or nothing on
+# the first call of a fresh object.
+check("coerce: bytes pass through",
+      ib.coerce_to_bytes(b"\x01\x02") == b"\x01\x02")
+check("coerce: int list, values masked to bytes",
+      ib.coerce_to_bytes([0, 0, 2, 24, 300]) == b"\x00\x00\x02\x18\x2c")
+check("coerce: None -> empty", ib.coerce_to_bytes(None) == b"")
+
+
+class _FakeBytes:
+    def get_data(self):
+        return b"\xaa\xbb"
+
+
+check("coerce: GLib.Bytes-like unwrapped",
+      ib.coerce_to_bytes(_FakeBytes()) == b"\xaa\xbb")
+_flaky_calls = []
+
+
+def _flaky():
+    _flaky_calls.append(1)
+    return [] if len(_flaky_calls) == 1 else [65, 66]
+
+
+check("call_bytes: empty first call retried",
+      ib._call_bytes(_flaky) == b"AB" and len(_flaky_calls) == 2)
+check("call_bytes: raising getter -> empty",
+      ib._call_bytes(lambda: 1 / 0) == b"")
+
 print()
 if failures:
     print("FAILURES:", failures)
