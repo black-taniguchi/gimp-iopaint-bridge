@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-# Version: 1.9.5
+# Version: 1.9.6
 #
 # IOPaint Bridge - a GIMP 3 plug-in that sends the current selection to a
 # locally running IOPaint server (LaMa etc.) and inserts the result as a
@@ -63,7 +63,7 @@ except Exception:  # pragma: no cover - outside GIMP there is no typelib
     GObject = None
 
 PLUGIN_ID = "iopaint-bridge"
-PLUGIN_VERSION = "1.9.5"
+PLUGIN_VERSION = "1.9.6"
 PROC_ERASE = "plug-in-iopaint-bridge-erase"
 PROC_STOP = "plug-in-iopaint-bridge-stop-server"
 
@@ -655,11 +655,55 @@ def probe_image_parasites(image, log):
             raw = _parasite_bytes(par)
             log.append("parasite %s: %d bytes, ICC-like: %s"
                        % (name, len(raw), looks_like_icc(raw)))
+            if not raw:
+                # The data accessor came back empty; record what
+                # the binding actually offers so the right one can
+                # be used next round.
+                try:
+                    got = par.get_data()
+                    log.append(
+                        "parasite %s: get_data() -> type %s, repr %.80r"
+                        % (name, type(got).__name__, got))
+                except Exception as e:
+                    log.append(
+                        "parasite %s: get_data() raised: %s" % (name, e))
+                try:
+                    log.append(
+                        "parasite %s: get_length() -> %r"
+                        % (name, par.get_length()))
+                except Exception as e:
+                    log.append(
+                        "parasite %s: get_length() raised: %s" % (name, e))
+                try:
+                    log.append(
+                        "parasite %s: methods: %s"
+                        % (name, ", ".join(
+                            m for m in dir(par)
+                            if not m.startswith("_"))))
+                except Exception:
+                    pass
             if str(name) == "icc-profile" and looks_like_icc(raw):
                 return raw
         except Exception as e:
             log.append("parasite %s: read failed: %s" % (name, e))
     return None
+
+
+def probe_profile_object(image, log):
+    """Log the ColorProfile object's public methods: the sRGB
+    predicate used for the not-sRGB warning turned out not to
+    exist under its expected name in one GIMP build, so record
+    what this build actually offers."""
+    try:
+        prof = image.get_color_profile()
+        if prof is None:
+            log.append("profile object: none")
+            return
+        log.append("profile object methods: %s"
+                   % ", ".join(m for m in dir(prof)
+                               if not m.startswith("_")))
+    except Exception as e:
+        log.append("profile object probe failed: %s" % e)
 
 
 # ===========================================================================
@@ -1097,6 +1141,7 @@ if GIMP_AVAILABLE:
             # GIMP's hands, not a copy that had to survive an
             # export or a file association.
             par_icc = probe_image_parasites(image, profile_log)
+            probe_profile_object(image, profile_log)
             if par_icc is not None:
                 stamped = stamp_png_with_icc(path_out, par_icc)
                 profile_log.append(
