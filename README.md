@@ -65,6 +65,8 @@ remembered by GIMP.
 | Crop margin (px) | `128` — margin around the mask included in the crop |
 | Crop trigger size (px) | `800` — Crop runs when the image's longer side exceeds this |
 | Resize limit (px) | `1280` — longer-side limit for the Resize strategy |
+| Result layer opacity (%) | `100` — below 100, the erase blends with the original |
+| Keep mask as channel | off — keeps the selection as a named channel (`IOPaint Bridge Mask ...`) and restores the selection after the run, so the same area can be re-run or adjusted |
 
 To stop a server that this plug-in started, use
 **Filters > Enhance > IOPaint Bridge: Stop Server**. It only stops the

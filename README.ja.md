@@ -44,6 +44,8 @@ GIMP ──(選択範囲→マスク, 画像をPNG化)──▶ プラグイン(
 | Crop margin (px) | `128`（Crop 時にマスクの周囲をどれだけ含めて切り出すか） |
 | Crop trigger size (px) | `800`（画像の長辺がこれを超えたら Crop が発動） |
 | Resize limit (px) | `1280`（Resize 戦略時の長辺の上限） |
+| Result layer opacity (%) | `100`（100未満だと結果レイヤーが薄くなり、元の画像と混ざります＝薄く消す） |
+| Keep mask as channel | オフ（オンにすると選択範囲を「IOPaint Bridge Mask (時刻)」という名前のチャンネルとして残し、実行後に選択も復元します。同じ範囲の再実行や調整ができます） |
 
 サーバを止めたいときは **フィルター > 強調 > IOPaint Bridge: Stop Server**（このプラグインが起動したサーバだけを、pid ファイル経由で安全に止めます。コマンドラインに iopaint を含まないプロセスは止めません）。
 

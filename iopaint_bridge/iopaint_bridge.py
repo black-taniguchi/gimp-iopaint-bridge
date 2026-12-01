@@ -60,7 +60,7 @@ except Exception:  # pragma: no cover - outside GIMP there is no typelib
     GObject = None
 
 PLUGIN_ID = "iopaint-bridge"
-PLUGIN_VERSION = "1.2.0"
+PLUGIN_VERSION = "1.3.0"
 PROC_ERASE = "plug-in-iopaint-bridge-erase"
 PROC_STOP = "plug-in-iopaint-bridge-stop-server"
 
@@ -457,6 +457,14 @@ if GIMP_AVAILABLE:
         except AttributeError:
             image.add_layer(layer, position)
 
+    def set_layer_opacity(layer, percent):
+        """Best-effort result-layer opacity (GIMP 3 uses 0.0-1.0)."""
+        value = max(0.0, min(1.0, float(percent) / 100.0))
+        try:
+            layer.set_opacity(value)
+        except Exception:
+            pass
+
     def erase_run(procedure, run_mode, image, drawables, config, data):
         temp_files = []
         context_pushed = False
@@ -503,6 +511,8 @@ if GIMP_AVAILABLE:
             crop_margin = config.get_property("crop-margin")
             crop_trigger_size = config.get_property("crop-trigger-size")
             resize_limit = config.get_property("resize-limit")
+            result_opacity = config.get_property("result-opacity")
+            keep_mask = config.get_property("keep-mask")
 
             Gimp.progress_init("IOPaint Bridge...")
             image.undo_group_start()
@@ -555,10 +565,20 @@ if GIMP_AVAILABLE:
                     except Exception:
                         pass
                 if saved_sel is not None and image.is_valid():
-                    try:
-                        image.remove_channel(saved_sel)
-                    except Exception:
-                        pass
+                    if keep_mask:
+                        # Keep the mask as a named channel so the
+                        # selection can be reused (and saved in XCF).
+                        try:
+                            saved_sel.set_name(
+                                "IOPaint Bridge Mask (%s)"
+                                % time.strftime("%H:%M:%S"))
+                        except Exception:
+                            pass
+                    else:
+                        try:
+                            image.remove_channel(saved_sel)
+                        except Exception:
+                            pass
 
             # --- Make sure the IOPaint server is up ----------------------
             Gimp.progress_set_text("IOPaint Bridge: contacting server...")
@@ -589,6 +609,16 @@ if GIMP_AVAILABLE:
             for layer in new_layers:
                 insert_layer(image, layer, None, 0)
                 layer.set_name("IOPaint Bridge Result (%s)" % model)
+                if result_opacity < 100:
+                    set_layer_opacity(layer, result_opacity)
+
+            if keep_mask and saved_sel is not None and image.is_valid():
+                # Restore the selection from the kept mask channel so
+                # the same area can be re-run or adjusted right away.
+                try:
+                    selection_load(image, saved_sel)
+                except Exception:
+                    pass
 
             if stop_after and started_pid is not None:
                 stop_server()
@@ -722,6 +752,17 @@ if GIMP_AVAILABLE:
                 "resize-limit", "Resize _limit (px)",
                 "Longer side limit when the Resize HD strategy runs",
                 0, 32768, 1280, GObject.ParamFlags.READWRITE)
+            procedure.add_int_argument(
+                "result-opacity", "Result layer _opacity (%)",
+                "Opacity applied to the inserted result layer; "
+                "below 100 the erase blends with the original",
+                0, 100, 100, GObject.ParamFlags.READWRITE)
+            procedure.add_boolean_argument(
+                "keep-mask", "_Keep mask as channel",
+                "Keep the selection as a named channel "
+                "(IOPaint Bridge Mask) and restore the selection "
+                "after the run, so the same area can be re-run",
+                False, GObject.ParamFlags.READWRITE)
             return procedure
 
     if __name__ == "__main__":
