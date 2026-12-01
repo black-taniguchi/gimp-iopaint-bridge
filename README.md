@@ -68,6 +68,12 @@ To stop a server that this plug-in started, use
 process recorded in its pid file, and refuses to kill a pid whose
 command line does not look like IOPaint.
 
+A server auto-started by this plug-in is also **stopped automatically
+when GIMP quits**: a tiny watchdog process (`watchdog.py`, stdlib only)
+monitors the GIMP process and terminates the server when GIMP exits,
+so no orphan IOPaint is left behind. A server you started yourself is
+never touched.
+
 ## Usage
 
 1. Select the object to erase, with a little margin around it.

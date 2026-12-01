@@ -60,7 +60,7 @@ except Exception:  # pragma: no cover - outside GIMP there is no typelib
     GObject = None
 
 PLUGIN_ID = "iopaint-bridge"
-PLUGIN_VERSION = "1.0.1"
+PLUGIN_VERSION = "1.1.0"
 PROC_ERASE = "plug-in-iopaint-bridge-erase"
 PROC_STOP = "plug-in-iopaint-bridge-stop-server"
 
@@ -140,7 +140,7 @@ def read_pid_record():
     return None
 
 
-def write_pid_record(pid, command, base_url):
+def write_pid_record(pid, command, base_url, watchdog_pid=None):
     os.makedirs(state_dir(), exist_ok=True)
     rec = {
         "pid": pid,
@@ -148,6 +148,7 @@ def write_pid_record(pid, command, base_url):
         "server_url": base_url,
         "started_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "plugin_version": PLUGIN_VERSION,
+        "watchdog_pid": watchdog_pid,
     }
     with open(pid_file_path(), "w", encoding="utf-8") as f:
         json.dump(rec, f, indent=2)
@@ -172,6 +173,65 @@ def pid_alive(pid):
         return True
     except OSError:
         return False
+
+
+def watchdog_script_path():
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "watchdog.py")
+
+
+def gimp_host_pid():
+    """PID of the GIMP process hosting this plug-in.
+
+    Plug-in processes are spawned by GIMP, so our parent pid is GIMP.
+    When that is not usable (already reparented to init), fall back to
+    looking up a process named like GIMP via pgrep. Returns 0 when
+    unknown; the watchdog is only started with a plausible pid.
+    """
+    ppid = os.getppid()
+    if ppid > 1:
+        return ppid
+    try:
+        out = subprocess.run(
+            ["pgrep", "-x", "GIMP"],
+            capture_output=True, text=True, timeout=5,
+        )
+        for token in (out.stdout or "").split():
+            return int(token)
+    except Exception:
+        pass
+    return 0
+
+
+def start_watchdog(server_pid):
+    """Spawn the watchdog that stops the server when GIMP exits.
+
+    Returns the watchdog pid, or None when it could not be started
+    (the server still works; it just will not auto-stop with GIMP).
+    The watchdog runs on the same interpreter as this plug-in (inside
+    GIMP that is GIMP's bundled Python) and needs stdlib only.
+    """
+    script = watchdog_script_path()
+    gimp_pid = gimp_host_pid()
+    if not os.path.isfile(script) or gimp_pid <= 1:
+        return None
+    try:
+        log = open(log_file_path(), "ab")
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, script, str(server_pid),
+                 str(gimp_pid), pid_file_path()],
+                stdin=subprocess.DEVNULL,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+                close_fds=True,
+            )
+        finally:
+            log.close()
+        return proc.pid
+    except Exception:
+        return None
 
 
 def start_server(command, base_url, timeout_s=120, progress=None):
@@ -232,6 +292,11 @@ def start_server(command, base_url, timeout_s=120, progress=None):
             )
         model = server_model(base_url, timeout=2)
         if model is not None:
+            # Arm the watchdog: when GIMP exits, it stops this server
+            # so no orphan IOPaint is left running.
+            watchdog_pid = start_watchdog(proc.pid)
+            write_pid_record(proc.pid, command, base_url,
+                             watchdog_pid=watchdog_pid)
             return proc.pid, model
         if progress:
             progress("Waiting for IOPaint server to start...")
@@ -283,6 +348,12 @@ def stop_server():
         if not pid_alive(pid):
             break
         time.sleep(0.25)
+    watchdog_pid = rec.get("watchdog_pid")
+    if watchdog_pid:
+        try:
+            os.kill(int(watchdog_pid), signal.SIGTERM)
+        except Exception:
+            pass
     try:
         os.remove(pid_file_path())
     except OSError:

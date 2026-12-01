@@ -32,6 +32,8 @@ fi
 
 mkdir -p "$DEST/iopaint_bridge"
 cp "$SRC_DIR/iopaint_bridge.py" "$DEST/iopaint_bridge/iopaint_bridge.py"
+cp "$SRC_DIR/watchdog.py" "$DEST/iopaint_bridge/watchdog.py"
 chmod +x "$DEST/iopaint_bridge/iopaint_bridge.py"
 echo "Installed: $DEST/iopaint_bridge/iopaint_bridge.py"
+echo "Installed: $DEST/iopaint_bridge/watchdog.py"
 echo "Restart GIMP, then use Filters > Enhance > IOPaint Bridge Erase..."

@@ -43,6 +43,8 @@ def check(name, cond):
 # 0. Plug-in source must be pure ASCII (GIMP drops some plug-ins otherwise).
 src = open(os.path.join(PLUGIN_DIR, "iopaint_bridge.py"), encoding="utf-8").read()
 check("plugin source is pure ASCII", all(ord(c) < 128 for c in src))
+wsrc = open(os.path.join(PLUGIN_DIR, "watchdog.py"), encoding="utf-8").read()
+check("watchdog source is pure ASCII", all(ord(c) < 128 for c in wsrc))
 
 # 1. Server is down: model lookup returns None.
 check("server down -> model None", ib.server_model(URL, timeout=1) is None)
@@ -82,6 +84,44 @@ try:
     check("no command -> RuntimeError", False)
 except RuntimeError as e:
     check("no command -> RuntimeError", "no start command" in str(e))
+
+# 8. Watchdog: when the (fake) GIMP process exits, the server it was
+# watching is terminated and the pid file is removed.
+import subprocess as _sp
+import time as _time
+
+# Children here must not inherit the bogus PYTHONHOME set in test 2;
+# a real interpreter dies on it (that is the point of test 2).
+clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONHOME"}
+fake_gimp = _sp.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                      env=clean_env)
+fake_server = _sp.Popen(
+    [sys.executable, "-c", "import time; time.sleep(60)"],
+    start_new_session=True, env=clean_env)
+ib.write_pid_record(fake_server.pid, "sleep", URL)
+watchdog = _sp.Popen(
+    [sys.executable, os.path.join(PLUGIN_DIR, "watchdog.py"),
+     str(fake_server.pid), str(fake_gimp.pid), ib.pid_file_path()],
+    stdout=_sp.DEVNULL, stderr=_sp.DEVNULL, start_new_session=True,
+    env=clean_env)
+_time.sleep(0.5)
+check("watchdog: server alive while GIMP alive",
+      fake_server.poll() is None)
+fake_gimp.kill()
+fake_gimp.wait()
+deadline = _time.time() + 15
+while _time.time() < deadline and fake_server.poll() is None:
+    _time.sleep(0.25)
+check("watchdog: server stopped after GIMP exit",
+      fake_server.poll() is not None)
+check("watchdog: pid file removed", ib.read_pid_record() is None)
+try:
+    watchdog.wait(timeout=10)
+except Exception:
+    watchdog.kill()
+    check("watchdog: exits after cleanup", False)
+else:
+    check("watchdog: exits after cleanup", True)
 
 print()
 if failures:
