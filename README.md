@@ -68,6 +68,8 @@ remembered by GIMP.
 | Result layer opacity (%) | `100` — below 100, the erase blends with the original |
 | Keep mask as channel | off — keeps the selection as a named channel (`IOPaint Bridge Mask ...`) and restores the selection after the run, so the same area can be re-run or adjusted |
 
+The result layer always carries a layer mask built from the erase mask: only the erased area comes from IOPaint, and every other pixel remains exactly the original. This also confines any color-profile round-trip shift (e.g. Display P3 photos) to the erased area.
+
 To stop a server that this plug-in started, use
 **Filters > Enhance > IOPaint Bridge: Stop Server**. It only stops the
 process recorded in its pid file, and refuses to kill a pid whose

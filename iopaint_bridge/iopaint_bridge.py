@@ -60,7 +60,7 @@ except Exception:  # pragma: no cover - outside GIMP there is no typelib
     GObject = None
 
 PLUGIN_ID = "iopaint-bridge"
-PLUGIN_VERSION = "1.3.0"
+PLUGIN_VERSION = "1.4.0"
 PROC_ERASE = "plug-in-iopaint-bridge-erase"
 PROC_STOP = "plug-in-iopaint-bridge-stop-server"
 
@@ -465,6 +465,25 @@ if GIMP_AVAILABLE:
         except Exception:
             pass
 
+    def add_result_mask(image, layer, channel):
+        """Give the result layer a layer mask built from the erase mask
+        channel, so only the erased area comes from IOPaint and every
+        other pixel stays exactly the original. This confines any
+        color-profile round-trip shift to the erased area."""
+        try:
+            mask = layer.create_mask(Gimp.AddMaskType.CHANNEL, channel)
+            layer.add_mask(mask)
+            return
+        except Exception:
+            pass
+        try:
+            selection_load(image, channel)
+            mask = layer.create_mask(Gimp.AddMaskType.SELECTION)
+            layer.add_mask(mask)
+            selection_none(image)
+        except Exception:
+            pass
+
     def erase_run(procedure, run_mode, image, drawables, config, data):
         temp_files = []
         context_pushed = False
@@ -564,21 +583,9 @@ if GIMP_AVAILABLE:
                         image.remove_layer(temp_mask_layer)
                     except Exception:
                         pass
-                if saved_sel is not None and image.is_valid():
-                    if keep_mask:
-                        # Keep the mask as a named channel so the
-                        # selection can be reused (and saved in XCF).
-                        try:
-                            saved_sel.set_name(
-                                "IOPaint Bridge Mask (%s)"
-                                % time.strftime("%H:%M:%S"))
-                        except Exception:
-                            pass
-                    else:
-                        try:
-                            image.remove_channel(saved_sel)
-                        except Exception:
-                            pass
+                # NOTE: saved_sel is kept alive here; the result layer
+                # still needs it as its layer-mask source. It is renamed
+                # (keep-mask) or removed in the outer finally.
 
             # --- Make sure the IOPaint server is up ----------------------
             Gimp.progress_set_text("IOPaint Bridge: contacting server...")
@@ -609,6 +616,8 @@ if GIMP_AVAILABLE:
             for layer in new_layers:
                 insert_layer(image, layer, None, 0)
                 layer.set_name("IOPaint Bridge Result (%s)" % model)
+                if saved_sel is not None:
+                    add_result_mask(image, layer, saved_sel)
                 if result_opacity < 100:
                     set_layer_opacity(layer, result_opacity)
 
@@ -632,6 +641,19 @@ if GIMP_AVAILABLE:
             return procedure.new_return_values(
                 Gimp.PDBStatusType.EXECUTION_ERROR, GLib.Error())
         finally:
+            if saved_sel is not None:
+                try:
+                    if image.is_valid():
+                        if keep_mask:
+                            # Keep the mask as a named channel so the
+                            # selection can be reused (and saved in XCF).
+                            saved_sel.set_name(
+                                "IOPaint Bridge Mask (%s)"
+                                % time.strftime("%H:%M:%S"))
+                        else:
+                            image.remove_channel(saved_sel)
+                except Exception:
+                    pass
             for p in temp_files:
                 if p and os.path.isfile(p):
                     try:
