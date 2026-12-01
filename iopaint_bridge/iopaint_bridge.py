@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-# Version: 1.9.1
+# Version: 1.9.2
 #
 # IOPaint Bridge - a GIMP 3 plug-in that sends the current selection to a
 # locally running IOPaint server (LaMa etc.) and inserts the result as a
@@ -63,7 +63,7 @@ except Exception:  # pragma: no cover - outside GIMP there is no typelib
     GObject = None
 
 PLUGIN_ID = "iopaint-bridge"
-PLUGIN_VERSION = "1.9.1"
+PLUGIN_VERSION = "1.9.2"
 PROC_ERASE = "plug-in-iopaint-bridge-erase"
 PROC_STOP = "plug-in-iopaint-bridge-stop-server"
 
@@ -478,6 +478,29 @@ def transplant_png_profile(src_path, dst_path):
         return True
     except Exception:
         return False
+
+
+def copy_debug_files(dest_dir, named_paths):
+    """Copy the existing files among named_paths ({name: source})
+    into dest_dir under their fixed names, so the exact bytes sent
+    to and received from the server survive the temp cleanup for
+    troubleshooting. Returns the names actually copied."""
+    copied = []
+    try:
+        os.makedirs(dest_dir, exist_ok=True)
+    except Exception:
+        return copied
+    for name, src in named_paths.items():
+        try:
+            if src and os.path.isfile(src):
+                with open(src, "rb") as f:
+                    data = f.read()
+                with open(os.path.join(dest_dir, name), "wb") as f:
+                    f.write(data)
+                copied.append(name)
+        except Exception:
+            pass
+    return copied
 
 
 def extract_icc_from_jpeg(data):
@@ -899,6 +922,7 @@ if GIMP_AVAILABLE:
             resize_limit = config.get_property("resize-limit")
             result_opacity = config.get_property("result-opacity")
             keep_mask = config.get_property("keep-mask")
+            debug_keep = config.get_property("debug-keep-files")
             mask_feather = config.get_property("result-mask-feather")
             finish_blur = config.get_property("finish-blur")
             finish_grain = config.get_property("finish-grain")
@@ -1100,6 +1124,21 @@ if GIMP_AVAILABLE:
                             image.remove_channel(saved_sel)
                 except Exception:
                     pass
+            if locals().get("debug_keep"):
+                # Preserve the exact bytes exchanged with the
+                # server before the temp cleanup below deletes
+                # them (the sent image settles questions like the
+                # Display P3 round-trip shift).
+                try:
+                    dbg_dir = os.path.join(
+                        state_dir(), "debug",
+                        time.strftime("%Y%m%d-%H%M%S"))
+                    copy_debug_files(dbg_dir, {
+                        "input.png": locals().get("path_in"),
+                        "mask.png": locals().get("path_mask"),
+                        "result.png": locals().get("path_out")})
+                except Exception:
+                    pass
             for p in temp_files:
                 if p and os.path.isfile(p):
                     try:
@@ -1262,6 +1301,13 @@ if GIMP_AVAILABLE:
                 "Keep the selection as a named channel "
                 "(IOPaint Bridge Mask) and restore the selection "
                 "after the run, so the same area can be re-run",
+                False, GObject.ParamFlags.READWRITE)
+            procedure.add_boolean_argument(
+                "debug-keep-files", "Keep _debug files",
+                "Keep the PNG files sent to and received from "
+                "IOPaint (input.png, mask.png, result.png) in a "
+                "timestamped debug subfolder of the plug-in "
+                "config folder, for troubleshooting",
                 False, GObject.ParamFlags.READWRITE)
             return procedure
 

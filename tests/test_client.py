@@ -212,6 +212,20 @@ check("icc: stamped PNG reads back the same profile",
 check("icc: missing file -> None",
       ib.extract_icc_from_file(os.path.join(_png_dir, "nope.jpg")) is None)
 
+# 11. Debug file keeping: the exact sent/received bytes survive.
+_dbg_src = os.path.join(_png_dir, "dbg_src.bin")
+with open(_dbg_src, "wb") as f:
+    f.write(b"sent-bytes")
+_dbg_dir = os.path.join(_png_dir, "debug", "20261202-020000")
+_copied = ib.copy_debug_files(_dbg_dir, {
+    "input.png": _dbg_src,
+    "mask.png": os.path.join(_png_dir, "missing.png"),
+    "result.png": None})
+check("debug: only existing files copied", _copied == ["input.png"])
+check("debug: copied bytes identical",
+      open(os.path.join(_dbg_dir, "input.png"), "rb").read()
+      == b"sent-bytes")
+
 print()
 if failures:
     print("FAILURES:", failures)
