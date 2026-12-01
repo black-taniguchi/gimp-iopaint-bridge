@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-# Version: 1.7.1
+# Version: 1.8.0
 #
 # IOPaint Bridge - a GIMP 3 plug-in that sends the current selection to a
 # locally running IOPaint server (LaMa etc.) and inserts the result as a
@@ -61,7 +61,7 @@ except Exception:  # pragma: no cover - outside GIMP there is no typelib
     GObject = None
 
 PLUGIN_ID = "iopaint-bridge"
-PLUGIN_VERSION = "1.7.1"
+PLUGIN_VERSION = "1.8.0"
 PROC_ERASE = "plug-in-iopaint-bridge-erase"
 PROC_STOP = "plug-in-iopaint-bridge-stop-server"
 
@@ -582,6 +582,68 @@ if GIMP_AVAILABLE:
                 feather_result_mask(layer, feather_px)
         return added
 
+    def set_tone_mode(layer):
+        """Put a layer into a color-only mode: LCh Color preferred
+        (hue + chroma from this layer, lightness from below), HSL
+        Color as fallback. Enum probing is pure Python, so a missing
+        mode cannot raise a PDB error dialog."""
+        for name in ("LCH_COLOR", "HSL_COLOR"):
+            mode = getattr(Gimp.LayerMode, name, None)
+            if mode is not None:
+                try:
+                    layer.set_mode(mode)
+                    return True
+                except Exception:
+                    pass
+        return False
+
+    def add_tone_layer(image, tone_file, channel, tone_px, grow_px,
+                       feather_px, warnings):
+        """Build the tone-correction layer (finish tone).
+
+        Inpainting fills are systematically flatter than their
+        surroundings: measured on a sky erase, the fill was short on
+        chroma (-3.5 LCh) and shifted in hue (+5 to +8 degrees),
+        because excess red (+17 levels) washes the blue out. No edge
+        finish can fix an interior tone, so this takes the tone from
+        the surroundings instead: load the pre-erase composite (the
+        exact PNG that was sent to IOPaint), blur it hard so the
+        surrounding colors diffuse across the erased band, and stack
+        it over the result in LCh Color mode with the erase mask, so
+        only hue and chroma are transplanted into the band while the
+        fill keeps its own lightness and detail.
+        Returns the list of tone layers created (usually one)."""
+        tone_layers = []
+        try:
+            loaded = Gimp.file_load_layers(
+                Gimp.RunMode.NONINTERACTIVE, image, tone_file)
+        except Exception:
+            warnings.append("tone layer could not be loaded")
+            return tone_layers
+        for layer in loaded:
+            try:
+                insert_layer(image, layer, None, 0)
+                layer.set_name("IOPaint Bridge Tone")
+                if not blur_drawable(layer, tone_px,
+                                     "IOPaint Bridge tone"):
+                    warnings.append("tone blur did not apply")
+                if not set_tone_mode(layer):
+                    warnings.append("tone mode did not apply")
+                masked = False
+                if grow_px and grow_px > 0:
+                    masked = add_result_mask_grown(
+                        image, layer, channel, grow_px,
+                        feather_px=feather_px)
+                if not masked:
+                    masked = add_result_mask(
+                        image, layer, channel, feather_px=feather_px)
+                if not masked:
+                    warnings.append("tone mask did not apply")
+                tone_layers.append(layer)
+            except Exception:
+                warnings.append("tone layer failed")
+        return tone_layers
+
     def erase_run(procedure, run_mode, image, drawables, config, data):
         temp_files = []
         warnings = []
@@ -634,6 +696,7 @@ if GIMP_AVAILABLE:
             mask_feather = config.get_property("result-mask-feather")
             finish_blur = config.get_property("finish-blur")
             finish_grain = config.get_property("finish-grain")
+            finish_tone = config.get_property("finish-tone")
 
             Gimp.progress_init("IOPaint Bridge...")
             image.undo_group_start()
@@ -746,6 +809,16 @@ if GIMP_AVAILABLE:
                         warnings.append("grain did not apply")
                 if result_opacity < 100:
                     set_layer_opacity(layer, result_opacity)
+            tone_layers = []
+            if (finish_tone and finish_tone > 0 and new_layers
+                    and saved_sel is not None):
+                # Tone correction goes on top of everything: a layer
+                # holding the pre-erase colors diffused across the
+                # band, in a color-only mode, masked to the band.
+                tone_layers = add_tone_layer(
+                    image, file_in, saved_sel, finish_tone,
+                    finish_blur if finish_blur else 0,
+                    mask_feather, warnings)
             if keep_mask and saved_sel is not None and image.is_valid():
                 # Restore the selection from the kept mask channel so
                 # the same area can be re-run or adjusted right away.
@@ -763,7 +836,7 @@ if GIMP_AVAILABLE:
                     image.set_selected_layers(list(new_layers))
                 except Exception:
                     pass
-                for layer in new_layers:
+                for layer in list(new_layers) + tone_layers:
                     try:
                         layer.set_edit_mask(False)
                     except Exception:
@@ -946,6 +1019,17 @@ if GIMP_AVAILABLE:
                 "full channel range (0 = off; a clean daylight sky "
                 "is around 0.01, a high-ISO photo much more)",
                 0.0, 1.0, 0.0, GObject.ParamFlags.READWRITE)
+            procedure.add_int_argument(
+                "finish-tone", "Finish _tone (px)",
+                "Tone correction: stack a copy of the pre-erase "
+                "image, blurred by this amount so the surrounding "
+                "colors diffuse across the erased band, over the "
+                "result in LCh Color mode, masked to the band. Only "
+                "hue and chroma are taken from it, so the fill's "
+                "flat, desaturated tone is replaced by the "
+                "surroundings while its lightness stays (0 = off; "
+                "use at least the band width)",
+                0, 1000, 0, GObject.ParamFlags.READWRITE)
             procedure.add_boolean_argument(
                 "keep-mask", "_Keep mask as channel",
                 "Keep the selection as a named channel "
