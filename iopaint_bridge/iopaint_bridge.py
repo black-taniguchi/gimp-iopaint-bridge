@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-# Version: 1.4.1
+# Version: 1.5.0
 #
 # IOPaint Bridge - a GIMP 3 plug-in that sends the current selection to a
 # locally running IOPaint server (LaMa etc.) and inserts the result as a
@@ -61,7 +61,7 @@ except Exception:  # pragma: no cover - outside GIMP there is no typelib
     GObject = None
 
 PLUGIN_ID = "iopaint-bridge"
-PLUGIN_VERSION = "1.4.1"
+PLUGIN_VERSION = "1.5.0"
 PROC_ERASE = "plug-in-iopaint-bridge-erase"
 PROC_STOP = "plug-in-iopaint-bridge-stop-server"
 
@@ -466,7 +466,26 @@ if GIMP_AVAILABLE:
         except Exception:
             pass
 
-    def add_result_mask(image, layer, channel):
+    def feather_result_mask(layer, px):
+        """Gaussian-blur the result layer's mask so the boundary
+        between the inpainted fill and the original cross-fades
+        instead of stepping (visible as stripes on smooth gradients
+        such as sky). Best effort: silently keeps the hard mask if
+        the filter API is unavailable."""
+        try:
+            mask = layer.get_mask()
+            if mask is None:
+                return
+            filt = Gimp.DrawableFilter.new(
+                mask, "gegl:gaussian-blur", "IOPaint Bridge feather")
+            config = filt.get_config()
+            config.set_property("std-dev-x", float(px))
+            config.set_property("std-dev-y", float(px))
+            mask.merge_filter(filt)
+        except Exception:
+            pass
+
+    def add_result_mask(image, layer, channel, feather_px=0):
         """Give the result layer a layer mask built from the erase mask
         channel, so only the erased area comes from IOPaint and every
         other pixel stays exactly the original. This confines any
@@ -496,6 +515,8 @@ if GIMP_AVAILABLE:
                 layer.set_edit_mask(False)
             except Exception:
                 pass
+            if feather_px and feather_px > 0:
+                feather_result_mask(layer, feather_px)
 
     def erase_run(procedure, run_mode, image, drawables, config, data):
         temp_files = []
@@ -545,6 +566,7 @@ if GIMP_AVAILABLE:
             resize_limit = config.get_property("resize-limit")
             result_opacity = config.get_property("result-opacity")
             keep_mask = config.get_property("keep-mask")
+            mask_feather = config.get_property("result-mask-feather")
 
             Gimp.progress_init("IOPaint Bridge...")
             image.undo_group_start()
@@ -630,7 +652,8 @@ if GIMP_AVAILABLE:
                 insert_layer(image, layer, None, 0)
                 layer.set_name("IOPaint Bridge Result (%s)" % model)
                 if saved_sel is not None:
-                    add_result_mask(image, layer, saved_sel)
+                    add_result_mask(image, layer, saved_sel,
+                                    feather_px=mask_feather)
                 if result_opacity < 100:
                     set_layer_opacity(layer, result_opacity)
             if new_layers:
@@ -799,6 +822,12 @@ if GIMP_AVAILABLE:
                 "Opacity applied to the inserted result layer; "
                 "below 100 the erase blends with the original",
                 0, 100, 100, GObject.ParamFlags.READWRITE)
+            procedure.add_int_argument(
+                "result-mask-feather", "Result mask _feather (px)",
+                "Gaussian blur applied to the result layer's mask; "
+                "softens the fill boundary on smooth gradients "
+                "such as sky (0 = hard edge)",
+                0, 500, 0, GObject.ParamFlags.READWRITE)
             procedure.add_boolean_argument(
                 "keep-mask", "_Keep mask as channel",
                 "Keep the selection as a named channel "

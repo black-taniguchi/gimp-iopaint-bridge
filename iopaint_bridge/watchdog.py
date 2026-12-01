@@ -1,5 +1,5 @@
 # IOPaint Bridge watchdog (stdlib only, ASCII).
-# Version: 1.4.1
+# Version: 1.5.0
 #
 # Started by the plug-in right after it auto-starts the IOPaint server.
 # It watches the GIMP process: when GIMP exits, it terminates the
