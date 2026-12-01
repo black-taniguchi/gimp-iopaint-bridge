@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-# Version: 1.5.0
+# Version: 1.6.0
 #
 # IOPaint Bridge - a GIMP 3 plug-in that sends the current selection to a
 # locally running IOPaint server (LaMa etc.) and inserts the result as a
@@ -61,7 +61,7 @@ except Exception:  # pragma: no cover - outside GIMP there is no typelib
     GObject = None
 
 PLUGIN_ID = "iopaint-bridge"
-PLUGIN_VERSION = "1.5.0"
+PLUGIN_VERSION = "1.6.0"
 PROC_ERASE = "plug-in-iopaint-bridge-erase"
 PROC_STOP = "plug-in-iopaint-bridge-stop-server"
 
@@ -466,24 +466,46 @@ if GIMP_AVAILABLE:
         except Exception:
             pass
 
+    def blur_drawable(drawable, px, name):
+        """Gaussian-blur a drawable via a GEGL filter. Best effort:
+        silently does nothing if the filter API is unavailable."""
+        try:
+            filt = Gimp.DrawableFilter.new(
+                drawable, "gegl:gaussian-blur", name)
+            config = filt.get_config()
+            config.set_property("std-dev-x", float(px))
+            config.set_property("std-dev-y", float(px))
+            drawable.merge_filter(filt)
+        except Exception:
+            pass
+
     def feather_result_mask(layer, px):
         """Gaussian-blur the result layer's mask so the boundary
         between the inpainted fill and the original cross-fades
         instead of stepping (visible as stripes on smooth gradients
-        such as sky). Best effort: silently keeps the hard mask if
-        the filter API is unavailable."""
+        such as sky)."""
         try:
             mask = layer.get_mask()
-            if mask is None:
-                return
-            filt = Gimp.DrawableFilter.new(
-                mask, "gegl:gaussian-blur", "IOPaint Bridge feather")
-            config = filt.get_config()
-            config.set_property("std-dev-x", float(px))
-            config.set_property("std-dev-y", float(px))
-            mask.merge_filter(filt)
         except Exception:
-            pass
+            mask = None
+        if mask is not None:
+            blur_drawable(mask, px, "IOPaint Bridge feather")
+
+    def grow_channel(image, channel, px):
+        """Return a new channel holding the given channel's selection
+        grown by px pixels, or None on failure."""
+        try:
+            selection_load(image, channel)
+            try:
+                Gimp.Selection.grow(image, px)
+            except Exception:
+                selection_none(image)
+                return None
+            grown = selection_save(image)
+            selection_none(image)
+            return grown
+        except Exception:
+            return None
 
     def add_result_mask(image, layer, channel, feather_px=0):
         """Give the result layer a layer mask built from the erase mask
@@ -523,6 +545,7 @@ if GIMP_AVAILABLE:
         context_pushed = False
         undo_open = False
         saved_sel = None
+        grown_channel = None
         temp_mask_layer = None
         try:
             if len(drawables) != 1:
@@ -567,6 +590,7 @@ if GIMP_AVAILABLE:
             result_opacity = config.get_property("result-opacity")
             keep_mask = config.get_property("keep-mask")
             mask_feather = config.get_property("result-mask-feather")
+            finish_blur = config.get_property("finish-blur")
 
             Gimp.progress_init("IOPaint Bridge...")
             image.undo_group_start()
@@ -646,13 +670,27 @@ if GIMP_AVAILABLE:
 
             # --- Insert the result as a new layer -------------------------
             Gimp.progress_set_text("IOPaint Bridge: inserting result...")
+            mask_channel = saved_sel
+            if finish_blur and finish_blur > 0 and saved_sel is not None:
+                # Finish blur: the layer mask is built from a grown
+                # copy of the erase mask, and the result layer itself
+                # is blurred by the same amount, so the flat fill and
+                # the real surroundings mix inside the layer across
+                # the whole band, not just at its edge.
+                grown_channel = grow_channel(
+                    image, saved_sel, finish_blur)
+                if grown_channel is not None:
+                    mask_channel = grown_channel
             new_layers = Gimp.file_load_layers(
                 Gimp.RunMode.NONINTERACTIVE, image, file_out)
             for layer in new_layers:
                 insert_layer(image, layer, None, 0)
                 layer.set_name("IOPaint Bridge Result (%s)" % model)
-                if saved_sel is not None:
-                    add_result_mask(image, layer, saved_sel,
+                if finish_blur and finish_blur > 0:
+                    blur_drawable(layer, finish_blur,
+                                  "IOPaint Bridge finish blur")
+                if mask_channel is not None:
+                    add_result_mask(image, layer, mask_channel,
                                     feather_px=mask_feather)
                 if result_opacity < 100:
                     set_layer_opacity(layer, result_opacity)
@@ -684,6 +722,12 @@ if GIMP_AVAILABLE:
             return procedure.new_return_values(
                 Gimp.PDBStatusType.EXECUTION_ERROR, GLib.Error())
         finally:
+            if grown_channel is not None:
+                try:
+                    if image.is_valid():
+                        image.remove_channel(grown_channel)
+                except Exception:
+                    pass
             if saved_sel is not None:
                 try:
                     if image.is_valid():
@@ -827,6 +871,13 @@ if GIMP_AVAILABLE:
                 "Gaussian blur applied to the result layer's mask; "
                 "softens the fill boundary on smooth gradients "
                 "such as sky (0 = hard edge)",
+                0, 500, 0, GObject.ParamFlags.READWRITE)
+            procedure.add_int_argument(
+                "finish-blur", "Finish _blur (px)",
+                "Blur the result layer itself by this amount and "
+                "grow its layer mask by the same amount, so the "
+                "flat fill mixes with the real surroundings across "
+                "the whole erased band (0 = off)",
                 0, 500, 0, GObject.ParamFlags.READWRITE)
             procedure.add_boolean_argument(
                 "keep-mask", "_Keep mask as channel",
