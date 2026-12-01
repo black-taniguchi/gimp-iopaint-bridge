@@ -12,6 +12,9 @@ import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
+LAST_REQUEST = {}
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -28,6 +31,8 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, json.dumps({"name": "lama"}).encode())
         elif self.path == "/api/v1/server-config":
             self._send(200, b"{}")
+        elif self.path == "/api/v1/last-request":
+            self._send(200, json.dumps(LAST_REQUEST).encode())
         else:
             self._send(404, b"{}")
 
@@ -43,6 +48,11 @@ class Handler(BaseHTTPRequestHandler):
             assert image.startswith(b"\x89PNG"), "image is not PNG"
             assert mask.startswith(b"\x89PNG"), "mask is not PNG"
             assert req.get("hd_strategy") in ("Original", "Resize", "Crop")
+            LAST_REQUEST.clear()
+            for key in ("hd_strategy", "hd_strategy_crop_margin",
+                        "hd_strategy_crop_trigger_size",
+                        "hd_strategy_resize_limit"):
+                LAST_REQUEST[key] = req.get(key)
         except Exception as e:
             self._send(400, json.dumps({"detail": str(e)}).encode())
             return

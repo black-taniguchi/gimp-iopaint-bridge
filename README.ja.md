@@ -41,6 +41,9 @@ GIMP ──(選択範囲→マスク, 画像をPNG化)──▶ プラグイン(
 | Auto-start server | ON（サーバ未起動なら上記コマンドで起動） |
 | Stop server after run | OFF 推奨（ON にすると毎回サーバを落とすので遅い） |
 | HD strategy | `Crop`（Original / Resize / Crop から選択） |
+| Crop margin (px) | `128`（Crop 時にマスクの周囲をどれだけ含めて切り出すか） |
+| Crop trigger size (px) | `800`（画像の長辺がこれを超えたら Crop が発動） |
+| Resize limit (px) | `1280`（Resize 戦略時の長辺の上限） |
 
 サーバを止めたいときは **フィルター > 強調 > IOPaint Bridge: Stop Server**（このプラグインが起動したサーバだけを、pid ファイル経由で安全に止めます。コマンドラインに iopaint を含まないプロセスは止めません）。
 

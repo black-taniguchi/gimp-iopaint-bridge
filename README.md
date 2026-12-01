@@ -62,6 +62,9 @@ remembered by GIMP.
 | Auto-start server | on |
 | Stop server after run | off (recommended; restarting is slow) |
 | HD strategy | `Crop` (one of Original / Resize / Crop) |
+| Crop margin (px) | `128` — margin around the mask included in the crop |
+| Crop trigger size (px) | `800` — Crop runs when the image's longer side exceeds this |
+| Resize limit (px) | `1280` — longer-side limit for the Resize strategy |
 
 To stop a server that this plug-in started, use
 **Filters > Enhance > IOPaint Bridge: Stop Server**. It only stops the

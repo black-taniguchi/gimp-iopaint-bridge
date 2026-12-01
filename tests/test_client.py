@@ -72,6 +72,15 @@ check("inpaint round-trip echoes image", result == PNG_1PX)
 result2 = ib.inpaint(URL, PNG_1PX, PNG_1PX, hd_strategy="bogus", timeout_s=10)
 check("bad hd_strategy falls back to Crop", result2 == PNG_1PX)
 
+# 5b. HD strategy numeric parameters are passed through to the server.
+ib.inpaint(URL, PNG_1PX, PNG_1PX, hd_strategy="Crop", crop_margin=64,
+           crop_trigger_size=500, resize_limit=1024, timeout_s=10)
+last = ib.http_get_json(URL + "/api/v1/last-request", timeout=5)
+check("crop params passed through",
+      last.get("hd_strategy_crop_margin") == 64
+      and last.get("hd_strategy_crop_trigger_size") == 500
+      and last.get("hd_strategy_resize_limit") == 1024)
+
 # 6. stop_server kills exactly the recorded process and cleans up.
 msg = ib.stop_server()
 check("stop_server reports stopped", "stopped" in msg)

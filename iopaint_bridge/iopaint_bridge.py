@@ -60,7 +60,7 @@ except Exception:  # pragma: no cover - outside GIMP there is no typelib
     GObject = None
 
 PLUGIN_ID = "iopaint-bridge"
-PLUGIN_VERSION = "1.1.0"
+PLUGIN_VERSION = "1.2.0"
 PROC_ERASE = "plug-in-iopaint-bridge-erase"
 PROC_STOP = "plug-in-iopaint-bridge-stop-server"
 
@@ -361,7 +361,16 @@ def stop_server():
     return "IOPaint server (pid %s) stopped." % pid
 
 
+def _clamp_int(value, lo, hi, default):
+    try:
+        value = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(lo, min(hi, value))
+
+
 def inpaint(base_url, image_bytes, mask_bytes, hd_strategy="Crop",
+            crop_margin=128, crop_trigger_size=800, resize_limit=1280,
             timeout_s=900):
     """POST image+mask (PNG bytes) to IOPaint, return result image bytes."""
     if hd_strategy not in HD_STRATEGIES:
@@ -370,9 +379,11 @@ def inpaint(base_url, image_bytes, mask_bytes, hd_strategy="Crop",
         "image": base64.b64encode(image_bytes).decode("ascii"),
         "mask": base64.b64encode(mask_bytes).decode("ascii"),
         "hd_strategy": hd_strategy,
-        "hd_strategy_crop_margin": 128,
-        "hd_strategy_crop_trigger_size": 800,
-        "hd_strategy_resize_limit": 1280,
+        "hd_strategy_crop_margin": _clamp_int(crop_margin, 0, 4096, 128),
+        "hd_strategy_crop_trigger_size": _clamp_int(
+            crop_trigger_size, 0, 32768, 800),
+        "hd_strategy_resize_limit": _clamp_int(
+            resize_limit, 0, 32768, 1280),
     }
     data = json.dumps(payload).encode("utf-8")
     url = normalize_base_url(base_url) + "/api/v1/inpaint"
@@ -489,6 +500,9 @@ if GIMP_AVAILABLE:
             startup_timeout = config.get_property("startup-timeout")
             request_timeout = config.get_property("request-timeout")
             hd_strategy = config.get_property("hd-strategy")
+            crop_margin = config.get_property("crop-margin")
+            crop_trigger_size = config.get_property("crop-trigger-size")
+            resize_limit = config.get_property("resize-limit")
 
             Gimp.progress_init("IOPaint Bridge...")
             image.undo_group_start()
@@ -562,7 +576,9 @@ if GIMP_AVAILABLE:
                 mask_bytes = f.read()
             result_bytes = inpaint(
                 server_url, image_bytes, mask_bytes,
-                hd_strategy=hd_strategy, timeout_s=request_timeout)
+                hd_strategy=hd_strategy, crop_margin=crop_margin,
+                crop_trigger_size=crop_trigger_size,
+                resize_limit=resize_limit, timeout_s=request_timeout)
             with open(path_out, "wb") as f:
                 f.write(result_bytes)
 
@@ -692,6 +708,20 @@ if GIMP_AVAILABLE:
                 "IOPaint HD strategy for erase models: "
                 "Original, Resize or Crop",
                 "Crop", GObject.ParamFlags.READWRITE)
+            procedure.add_int_argument(
+                "crop-margin", "Crop _margin (px)",
+                "Margin around the mask included in the crop when "
+                "the Crop HD strategy runs",
+                0, 4096, 128, GObject.ParamFlags.READWRITE)
+            procedure.add_int_argument(
+                "crop-trigger-size", "Crop _trigger size (px)",
+                "Crop strategy is used when the longer side of the "
+                "image is larger than this value",
+                0, 32768, 800, GObject.ParamFlags.READWRITE)
+            procedure.add_int_argument(
+                "resize-limit", "Resize _limit (px)",
+                "Longer side limit when the Resize HD strategy runs",
+                0, 32768, 1280, GObject.ParamFlags.READWRITE)
             return procedure
 
     if __name__ == "__main__":
