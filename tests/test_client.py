@@ -186,6 +186,32 @@ with open(_dst_png, "wb") as f:
 check("png transplant: non-PNG destination -> False",
       ib.transplant_png_profile(_src_png, _dst_png) is False)
 
+# 10. ICC extraction (JPEG APP2 / PNG iCCP) and PNG stamping: the
+# fallback profile source when the exported PNG carries none.
+_fake_icc = b"\x00\x00\x02\x18lcms" + b"FAKE-PROFILE-BODY" * 4
+_seg_data = b"ICC_PROFILE\x00" + bytes([1, 1]) + _fake_icc
+_jpeg_bytes = (b"\xff\xd8"
+               + b"\xff\xe2" + _struct.pack(">H", len(_seg_data) + 2)
+               + _seg_data
+               + b"\xff\xda")
+_src_jpg = os.path.join(_png_dir, "src.jpg")
+with open(_src_jpg, "wb") as f:
+    f.write(_jpeg_bytes)
+check("icc: extracted from JPEG APP2 segments",
+      ib.extract_icc_from_file(_src_jpg) == _fake_icc)
+with open(_src_png, "wb") as f:
+    f.write(_mk_png([_mk_chunk(b"iCCP", _iccp_data)]))
+check("icc: extracted from PNG iCCP",
+      ib.extract_icc_from_file(_src_png) == b"FAKE-ICC-BYTES")
+with open(_dst_png, "wb") as f:
+    f.write(_mk_png([]))
+check("icc: stamp PNG with raw ICC bytes",
+      ib.stamp_png_with_icc(_dst_png, _fake_icc) is True)
+check("icc: stamped PNG reads back the same profile",
+      ib.extract_icc_from_file(_dst_png) == _fake_icc)
+check("icc: missing file -> None",
+      ib.extract_icc_from_file(os.path.join(_png_dir, "nope.jpg")) is None)
+
 print()
 if failures:
     print("FAILURES:", failures)

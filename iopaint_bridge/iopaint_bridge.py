@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-# Version: 1.9.0
+# Version: 1.9.1
 #
 # IOPaint Bridge - a GIMP 3 plug-in that sends the current selection to a
 # locally running IOPaint server (LaMa etc.) and inserts the result as a
@@ -35,6 +35,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+import zlib
 
 # ---------------------------------------------------------------------------
 # GIMP imports are guarded so that the pure-stdlib client logic below can
@@ -62,7 +63,7 @@ except Exception:  # pragma: no cover - outside GIMP there is no typelib
     GObject = None
 
 PLUGIN_ID = "iopaint-bridge"
-PLUGIN_VERSION = "1.9.0"
+PLUGIN_VERSION = "1.9.1"
 PROC_ERASE = "plug-in-iopaint-bridge-erase"
 PROC_STOP = "plug-in-iopaint-bridge-stop-server"
 
@@ -466,6 +467,93 @@ def transplant_png_profile(src_path, dst_path):
         for ctype, raw in dst_chunks:
             if ctype == b"iCCP":
                 continue  # replaced by the transplanted profile
+            out.append(raw)
+            if ctype == b"IHDR" and not inserted:
+                out.append(iccp)
+                inserted = True
+        if not inserted:
+            return False
+        with open(dst_path, "wb") as f:
+            f.write(b"".join(out))
+        return True
+    except Exception:
+        return False
+
+
+def extract_icc_from_jpeg(data):
+    """Concatenate the ICC_PROFILE APP2 segments of JPEG bytes.
+    Returns the raw ICC profile, or None."""
+    if len(data) < 2 or data[:2] != b"\xff\xd8":
+        return None
+    parts = {}
+    pos = 2
+    while pos + 4 <= len(data):
+        if data[pos] != 0xFF:
+            break
+        marker = data[pos + 1]
+        if marker in (0xD8, 0xD9) or 0xD0 <= marker <= 0xD7:
+            pos += 2
+            continue
+        length = struct.unpack(">H", data[pos + 2:pos + 4])[0]
+        seg = data[pos + 4:pos + 2 + length]
+        if marker == 0xE2 and seg[:12] == b"ICC_PROFILE\x00":
+            parts[seg[12]] = seg[14:]
+        if marker == 0xDA:  # SOS: compressed data begins
+            break
+        pos += 2 + length
+    if not parts:
+        return None
+    return b"".join(parts[k] for k in sorted(parts))
+
+
+def extract_icc_from_file(path):
+    """Read a raw ICC profile from an image file: a PNG iCCP chunk
+    (zlib-compressed) or JPEG APP2 ICC_PROFILE segments."""
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except Exception:
+        return None
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        chunks = _png_chunks(data)
+        if chunks:
+            for ctype, raw in chunks:
+                if ctype == b"iCCP":
+                    payload = raw[8:-4]
+                    nul = payload.find(b"\x00")
+                    if nul >= 0 and payload[nul + 1:nul + 2] == b"\x00":
+                        try:
+                            return zlib.decompress(payload[nul + 2:])
+                        except Exception:
+                            return None
+        return None
+    if data[:2] == b"\xff\xd8":
+        return extract_icc_from_jpeg(data)
+    return None
+
+
+def _build_iccp_chunk(icc_bytes):
+    payload = b"ICC profile\x00\x00" + zlib.compress(icc_bytes)
+    return (struct.pack(">I", len(payload)) + b"iCCP" + payload
+            + struct.pack(
+                ">I", zlib.crc32(b"iCCP" + payload) & 0xFFFFFFFF))
+
+
+def stamp_png_with_icc(dst_path, icc_bytes):
+    """Insert (or replace) the iCCP chunk of the PNG at dst_path
+    with a profile built from raw ICC bytes. True on success."""
+    try:
+        iccp = _build_iccp_chunk(icc_bytes)
+        with open(dst_path, "rb") as f:
+            dst_data = f.read()
+        dst_chunks = _png_chunks(dst_data)
+        if not dst_chunks:
+            return False
+        out = [dst_data[:8]]
+        inserted = False
+        for ctype, raw in dst_chunks:
+            if ctype == b"iCCP":
+                continue  # replaced by the stamped profile
             out.append(raw)
             if ctype == b"IHDR" and not inserted:
                 out.append(iccp)
@@ -893,11 +981,25 @@ if GIMP_AVAILABLE:
                 f.write(result_bytes)
             # IOPaint returns an untagged PNG whose values are still
             # in the exported image's value space. Stamp it with the
-            # exported image's ICC profile so GIMP loads the result
-            # layer without color-converting the values (see
-            # transplant_png_profile). Best-effort: a no-op for
-            # profile-less sources and non-PNG results.
-            transplant_png_profile(path_in, path_out)
+            # image's ICC profile so GIMP loads the result layer
+            # without color-converting the values (see
+            # transplant_png_profile). First choice is the profile
+            # of the exported PNG itself; GIMP's PNG save does not
+            # always embed one, so fall back to the profile of the
+            # file the image was opened from (e.g. the camera
+            # JPEG). If neither exists, warn -- a silent no-op here
+            # is what made the v1.8.x tone hunt take so long.
+            if not transplant_png_profile(path_in, path_out):
+                icc = None
+                try:
+                    gio_src = image.get_file()
+                    if gio_src is not None:
+                        icc = extract_icc_from_file(gio_src.get_path())
+                except Exception:
+                    icc = None
+                if icc is None or not stamp_png_with_icc(path_out, icc):
+                    warnings.append(
+                        "no ICC profile found; result colors may shift")
 
             # --- Insert the result as a new layer -------------------------
             Gimp.progress_set_text("IOPaint Bridge: inserting result...")
