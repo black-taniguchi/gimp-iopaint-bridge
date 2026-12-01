@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-# Version: 1.9.3
+# Version: 1.9.4
 #
 # IOPaint Bridge - a GIMP 3 plug-in that sends the current selection to a
 # locally running IOPaint server (LaMa etc.) and inserts the result as a
@@ -63,7 +63,7 @@ except Exception:  # pragma: no cover - outside GIMP there is no typelib
     GObject = None
 
 PLUGIN_ID = "iopaint-bridge"
-PLUGIN_VERSION = "1.9.3"
+PLUGIN_VERSION = "1.9.4"
 PROC_ERASE = "plug-in-iopaint-bridge-erase"
 PROC_STOP = "plug-in-iopaint-bridge-stop-server"
 
@@ -1047,6 +1047,30 @@ if GIMP_AVAILABLE:
                 if not stamped:
                     warnings.append(
                         "no ICC profile found; result colors may shift")
+
+            # The stamping above is best-effort and cannot cover
+            # every case: the exported PNG may carry no profile,
+            # and the image's file may no longer be the camera
+            # original (an export re-points it -- a debug log once
+            # showed it aimed at the user's own profile-less PNG
+            # export in a temp folder). The reliable guard is
+            # detection: if the image itself is not sRGB, warn,
+            # because the IOPaint round trip is sRGB-based and
+            # GIMP color-converts the untagged result on load
+            # (measured: red +13 levels, saturation -0.05).
+            try:
+                img_profile = image.get_color_profile()
+                if (img_profile is not None
+                        and not img_profile.is_rgb_srgb()):
+                    profile_log.append("image profile: not sRGB")
+                    warnings.append(
+                        "image is not sRGB; IOPaint colors may shift "
+                        "(convert a duplicate to sRGB -- see README)")
+                else:
+                    profile_log.append("image profile: sRGB or none")
+            except Exception as e:
+                profile_log.append(
+                    "image profile check failed: %s" % e)
 
             # --- Insert the result as a new layer -------------------------
             Gimp.progress_set_text("IOPaint Bridge: inserting result...")
