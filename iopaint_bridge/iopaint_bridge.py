@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-# Version: 1.9.7
+# Version: 1.9.8
 #
 # IOPaint Bridge - a GIMP 3 plug-in that sends the current selection to a
 # locally running IOPaint server (LaMa etc.) and inserts the result as a
@@ -63,7 +63,7 @@ except Exception:  # pragma: no cover - outside GIMP there is no typelib
     GObject = None
 
 PLUGIN_ID = "iopaint-bridge"
-PLUGIN_VERSION = "1.9.7"
+PLUGIN_VERSION = "1.9.8"
 PROC_ERASE = "plug-in-iopaint-bridge-erase"
 PROC_STOP = "plug-in-iopaint-bridge-stop-server"
 
@@ -710,21 +710,7 @@ def probe_image_parasites(image, log):
     return None
 
 
-def probe_profile_object(image, log):
-    """Log the ColorProfile object's public methods: the sRGB
-    predicate used for the not-sRGB warning turned out not to
-    exist under its expected name in one GIMP build, so record
-    what this build actually offers."""
-    try:
-        prof = image.get_color_profile()
-        if prof is None:
-            log.append("profile object: none")
-            return
-        log.append("profile object methods: %s"
-                   % ", ".join(m for m in dir(prof)
-                               if not m.startswith("_")))
-    except Exception as e:
-        log.append("profile object probe failed: %s" % e)
+
 
 
 # ===========================================================================
@@ -1181,7 +1167,7 @@ if GIMP_AVAILABLE:
             par_icc = None
             if not stamped:
                 par_icc = probe_image_parasites(image, profile_log)
-            probe_profile_object(image, profile_log)
+
             if par_icc is not None:
                 stamped = stamp_png_with_icc(path_out, par_icc)
                 profile_log.append(
@@ -1237,7 +1223,7 @@ if GIMP_AVAILABLE:
                             Gimp.ColorProfile.new_rgb_srgb())
                     except Exception:
                         is_srgb = None
-                if is_srgb is False:
+                if is_srgb is False and not stamped:
                     profile_log.append("image profile: not sRGB")
                     warnings.append(
                         "image is not sRGB; IOPaint colors may shift "
