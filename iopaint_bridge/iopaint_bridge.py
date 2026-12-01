@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-# Version: 1.8.0
+# Version: 1.8.1
 #
 # IOPaint Bridge - a GIMP 3 plug-in that sends the current selection to a
 # locally running IOPaint server (LaMa etc.) and inserts the result as a
@@ -61,7 +61,7 @@ except Exception:  # pragma: no cover - outside GIMP there is no typelib
     GObject = None
 
 PLUGIN_ID = "iopaint-bridge"
-PLUGIN_VERSION = "1.8.0"
+PLUGIN_VERSION = "1.8.1"
 PROC_ERASE = "plug-in-iopaint-bridge-erase"
 PROC_STOP = "plug-in-iopaint-bridge-stop-server"
 
@@ -582,19 +582,56 @@ if GIMP_AVAILABLE:
                 feather_result_mask(layer, feather_px)
         return added
 
-    def set_tone_mode(layer):
-        """Put a layer into a color-only mode: LCh Color preferred
-        (hue + chroma from this layer, lightness from below), HSL
-        Color as fallback. Enum probing is pure Python, so a missing
-        mode cannot raise a PDB error dialog."""
-        for name in ("LCH_COLOR", "HSL_COLOR"):
-            mode = getattr(Gimp.LayerMode, name, None)
-            if mode is not None:
-                try:
-                    layer.set_mode(mode)
-                    return True
-                except Exception:
-                    pass
+    def set_tone_mode(layer, warnings):
+        """Put a layer into a color-only mode (hue + chroma from
+        this layer, lightness from below), LCh Color preferred.
+
+        v1.8.0 probed two fixed enum names and trusted set_mode()
+        when it did not raise -- on the target GIMP the call
+        "succeeded" yet the layer stayed in Normal mode, silently.
+        So now the candidates are discovered by introspecting the
+        LayerMode enum at runtime, and every set is verified by
+        reading the mode back and checking its name really is a
+        color mode. On failure the available color-ish mode names
+        are reported in the warning, and the caller removes the
+        layer (a Normal-mode tone layer would paint the blurred
+        original over the band -- worse than no tone layer)."""
+        try:
+            names = [n for n in dir(Gimp.LayerMode)
+                     if not n.startswith("_")]
+        except Exception:
+            names = []
+        candidates = []
+        for subs in (("LCH", "COLOR"), ("HSL", "COLOR"), ("COLOR",)):
+            for n in names:
+                if all(s in n for s in subs) and n not in candidates:
+                    candidates.append(n)
+                    break
+        for n in ("LCH_COLOR", "HSL_COLOR"):
+            if n not in candidates:
+                candidates.append(n)
+        for n in candidates:
+            mode = getattr(Gimp.LayerMode, n, None)
+            if mode is None:
+                continue
+            try:
+                layer.set_mode(mode)
+            except Exception:
+                continue
+            try:
+                back = layer.get_mode()
+                back_name = (getattr(back, "value_name", "")
+                             or str(back)).lower()
+                if "color" not in back_name:
+                    continue  # set accepted, but not a color mode
+            except Exception:
+                pass  # cannot read back; accept the set
+            return True
+        avail = [n for n in names
+                 if ("COLOR" in n or "LCH" in n or "HSL" in n)]
+        warnings.append(
+            "tone mode did not apply (color modes here: %s)"
+            % (", ".join(avail[:12]) if avail else "none found"))
         return False
 
     def add_tone_layer(image, tone_file, channel, tone_px, grow_px,
@@ -627,8 +664,15 @@ if GIMP_AVAILABLE:
                 if not blur_drawable(layer, tone_px,
                                      "IOPaint Bridge tone"):
                     warnings.append("tone blur did not apply")
-                if not set_tone_mode(layer):
-                    warnings.append("tone mode did not apply")
+                if not set_tone_mode(layer, warnings):
+                    # A tone layer stuck in Normal mode paints the
+                    # blurred original (cables and all) over the
+                    # band. Remove it instead of leaving harm.
+                    try:
+                        image.remove_layer(layer)
+                    except Exception:
+                        pass
+                    continue
                 masked = False
                 if grow_px and grow_px > 0:
                     masked = add_result_mask_grown(
