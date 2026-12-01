@@ -226,6 +226,21 @@ check("debug: copied bytes identical",
       open(os.path.join(_dbg_dir, "input.png"), "rb").read()
       == b"sent-bytes")
 
+# 12. ICC shape check: the gate for trusting parasite bytes as a
+# profile before stamping them into the result PNG.
+_fake_profile = bytearray(256)
+_fake_profile[0:4] = _struct.pack(">I", 256)
+_fake_profile[36:40] = b"acsp"
+check("icc shape: well-formed header accepted",
+      ib.looks_like_icc(bytes(_fake_profile)) is True)
+_bad = bytearray(_fake_profile)
+_bad[0:4] = _struct.pack(">I", 999)
+check("icc shape: size mismatch rejected",
+      ib.looks_like_icc(bytes(_bad)) is False)
+check("icc shape: too short rejected",
+      ib.looks_like_icc(b"\x00\x00\x02\x18") is False)
+check("icc shape: None rejected", ib.looks_like_icc(None) is False)
+
 print()
 if failures:
     print("FAILURES:", failures)

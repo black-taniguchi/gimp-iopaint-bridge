@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-# Version: 1.9.4
+# Version: 1.9.5
 #
 # IOPaint Bridge - a GIMP 3 plug-in that sends the current selection to a
 # locally running IOPaint server (LaMa etc.) and inserts the result as a
@@ -63,7 +63,7 @@ except Exception:  # pragma: no cover - outside GIMP there is no typelib
     GObject = None
 
 PLUGIN_ID = "iopaint-bridge"
-PLUGIN_VERSION = "1.9.4"
+PLUGIN_VERSION = "1.9.5"
 PROC_ERASE = "plug-in-iopaint-bridge-erase"
 PROC_STOP = "plug-in-iopaint-bridge-stop-server"
 
@@ -529,6 +529,19 @@ def extract_icc_from_jpeg(data):
     return b"".join(parts[k] for k in sorted(parts))
 
 
+def looks_like_icc(data):
+    """True when data has the shape of an ICC profile: at least
+    128 bytes, the size declared in the first 4 bytes matches the
+    actual length, and the 'acsp' signature sits at offset 36."""
+    if not data or len(data) < 128:
+        return False
+    try:
+        declared = struct.unpack(">I", bytes(data[:4]))[0]
+    except Exception:
+        return False
+    return declared == len(data) and bytes(data[36:40]) == b"acsp"
+
+
 def extract_icc_from_file(path):
     """Read a raw ICC profile from an image file: a PNG iCCP chunk
     (zlib-compressed) or JPEG APP2 ICC_PROFILE segments."""
@@ -588,6 +601,65 @@ def stamp_png_with_icc(dst_path, icc_bytes):
         return True
     except Exception:
         return False
+
+
+def _parasite_bytes(par):
+    """Best-effort extraction of a GimpParasite's data as bytes.
+    The GI binding may hand back bytes, a GLib.Bytes, or a list of
+    ints depending on version; accept all of them."""
+    try:
+        data = par.get_data()
+    except Exception:
+        return b""
+    if data is None:
+        return b""
+    if isinstance(data, (bytes, bytearray)):
+        return bytes(data)
+    try:
+        inner = data.get_data()
+        if isinstance(inner, (bytes, bytearray)):
+            return bytes(inner)
+    except Exception:
+        pass
+    try:
+        return bytes(bytearray(data))
+    except Exception:
+        return b""
+
+
+def probe_image_parasites(image, log):
+    """Look for raw ICC bytes in the image's parasites. GIMP keeps
+    the image's color profile as the "icc-profile" parasite, whose
+    data is the ICC profile itself -- unlike the exported PNG
+    (which carries no profile) and the image's file (which an
+    export re-points), this is the profile in GIMP's own hands.
+    Logs every parasite name; returns the ICC bytes when found
+    and plausible, else None."""
+    try:
+        names = image.get_parasite_list()
+    except Exception as e:
+        log.append("parasites: list failed: %s" % e)
+        return None
+    names = list(names) if names else []
+    log.append("parasites: %s"
+               % (", ".join(str(n) for n in names)
+                  if names else "(none)"))
+    for name in names:
+        lname = str(name).lower()
+        if "icc" not in lname and "profile" not in lname:
+            continue
+        try:
+            par = image.get_parasite(name)
+            if par is None:
+                continue
+            raw = _parasite_bytes(par)
+            log.append("parasite %s: %d bytes, ICC-like: %s"
+                       % (name, len(raw), looks_like_icc(raw)))
+            if str(name) == "icc-profile" and looks_like_icc(raw):
+                return raw
+        except Exception as e:
+            log.append("parasite %s: read failed: %s" % (name, e))
+    return None
 
 
 # ===========================================================================
@@ -1019,10 +1091,25 @@ if GIMP_AVAILABLE:
                 % ("PNG" if result_bytes[:8] == b"\x89PNG\r\n\x1a\n"
                    else "NOT PNG (first bytes %s)"
                    % result_bytes[:8].hex()))
-            if transplant_png_profile(path_in, path_out):
+            stamped = False
+            # (a) The image's own embedded profile data (the
+            # "icc-profile" parasite): the profile itself, in
+            # GIMP's hands, not a copy that had to survive an
+            # export or a file association.
+            par_icc = probe_image_parasites(image, profile_log)
+            if par_icc is not None:
+                stamped = stamp_png_with_icc(path_out, par_icc)
+                profile_log.append(
+                    "profile: stamp from image parasite: %s" % stamped)
+            # (b) The exported PNG's own profile, if it has one.
+            if not stamped and transplant_png_profile(path_in, path_out):
+                stamped = True
                 profile_log.append(
                     "profile: transplanted from the exported PNG")
-            else:
+            # (c) The profile of the file the image is currently
+            # associated with (an export may have re-pointed it
+            # away from the camera original).
+            if not stamped:
                 icc = None
                 src_path = None
                 try:
@@ -1034,19 +1121,17 @@ if GIMP_AVAILABLE:
                     profile_log.append(
                         "profile: source lookup error: %s" % e)
                 profile_log.append(
-                    "profile: exported PNG has none; source file: %s; "
-                    "ICC extracted: %s"
+                    "profile: source file: %s; ICC extracted: %s"
                     % (src_path,
                        "no" if icc is None
                        else "yes (%d bytes)" % len(icc)))
-                stamped = False
                 if icc is not None:
                     stamped = stamp_png_with_icc(path_out, icc)
                     profile_log.append(
                         "profile: stamp result: %s" % stamped)
-                if not stamped:
-                    warnings.append(
-                        "no ICC profile found; result colors may shift")
+            if not stamped:
+                warnings.append(
+                    "no ICC profile found; result colors may shift")
 
             # The stamping above is best-effort and cannot cover
             # every case: the exported PNG may carry no profile,
