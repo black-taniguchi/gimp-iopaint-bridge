@@ -1,0 +1,111 @@
+# IOPaint Bridge — a GIMP 3 plug-in for IOPaint
+
+[日本語版 README](README.ja.md)
+
+Erase the selected area of a GIMP image with a locally running
+[IOPaint](https://github.com/Sanster/IOPaint) server (LaMa etc.) and get
+the result back as a **new layer** — without leaving GIMP, and without
+the clunky IOPaint web UI.
+
+```
+GIMP ──(image PNG + selection as mask)──▶ this plug-in (thin client)
+                                              │ POST /api/v1/inpaint
+                                              ▼
+                                IOPaint server (your own venv)
+                                              │ result PNG
+                                              ▼
+                                new layer "IOPaint Bridge Result"
+```
+
+The plug-in itself is written with **Python's standard library only**.
+It never imports torch / SciPy / PIL, so IOPaint's Python environment
+(venv, system, whatever you use) is completely decoupled from GIMP's
+bundled Python. If the server is not running, the plug-in can start it
+for you using a **configurable start command** from its settings
+dialog, e.g.:
+
+```
+/path/to/iopaint_venv/bin/iopaint start --model=lama --device=mps --port=9090
+```
+
+## Requirements
+
+- GIMP **3.0 or later**
+- IOPaint 1.6, already running or startable via the start command
+- RGB images (convert grayscale via Image > Mode > RGB)
+
+## Installation
+
+1. Quit GIMP.
+2. Copy the `iopaint_bridge` folder into GIMP's plug-ins folder
+   (check Preferences > Folders > Plug-Ins for the exact location):
+   - macOS: `~/Library/Application Support/GIMP/3.2/plug-ins/`
+   - Linux: `~/.config/GIMP/3.2/plug-ins/`
+   - or run `./install.sh` and let it detect the folder.
+3. Make the plug-in executable:
+   `chmod +x ".../plug-ins/iopaint_bridge/iopaint_bridge.py"`
+   - Note: GIMP 3 requires the folder name to match the file name
+     exactly (`iopaint_bridge/iopaint_bridge.py`), otherwise the
+     plug-in is silently ignored.
+4. Restart GIMP. The menu **Filters > Enhance > IOPaint Bridge Erase...**
+   appears.
+
+## First-time settings
+
+The settings dialog opens when you run the plug-in. Values are
+remembered by GIMP.
+
+| Setting | Example |
+|---|---|
+| Server URL | `http://127.0.0.1:9090` |
+| Start command | `/path/to/iopaint_venv/bin/iopaint start --model=lama --device=mps --port=9090` |
+| Auto-start server | on |
+| Stop server after run | off (recommended; restarting is slow) |
+| HD strategy | `Crop` (one of Original / Resize / Crop) |
+
+To stop a server that this plug-in started, use
+**Filters > Enhance > IOPaint Bridge: Stop Server**. It only stops the
+process recorded in its pid file, and refuses to kill a pid whose
+command line does not look like IOPaint.
+
+## Usage
+
+1. Select the object to erase, with a little margin around it.
+   A rough rectangle is usually enough — LaMa reads the surrounding
+   context and reconnects lines and textures surprisingly well.
+2. Run **Filters > Enhance > IOPaint Bridge Erase...**
+3. The result lands on a new layer; delete the layer to undo.
+
+If the border feels tight, grow the selection first
+(Select > Grow by a few pixels) so shadows are included in the mask.
+
+## Notes
+
+- The exported source is the visible composite of the image
+  ("what you see"). The mask is built on a temporary layer that is
+  cleaned up automatically.
+- Talks to IOPaint 1.6's `POST /api/v1/inpaint` (base64 JSON);
+  liveness/model check via `GET /api/v1/model`.
+- Server log and pid file live in GIMP's config directory
+  (`iopaint-bridge-server.log` / `iopaint-bridge-server.json`).
+- When spawning the server, `PYTHONHOME` / `PYTHONPATH` inherited from
+  GIMP are scrubbed: GIMP sets `PYTHONHOME` for its own bundled
+  Python, which otherwise kills a venv interpreter of a different
+  version at startup (`No module named 'encodings'`).
+- The plug-in source is intentionally **pure ASCII**; non-ASCII bytes
+  in a GIMP Python plug-in have been observed to make GIMP silently
+  drop the plug-in on some platforms (documented by the Deep Erase
+  project).
+
+## Tests
+
+The client logic (auto-start → inpaint round-trip → stop) can be
+tested without GIMP, against a mock IOPaint server:
+
+```bash
+python3 tests/test_client.py
+```
+
+## License
+
+GPL-3.0-or-later. See [LICENSE](LICENSE).

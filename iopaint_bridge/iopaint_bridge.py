@@ -1,0 +1,627 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+#
+# IOPaint Bridge - a GIMP 3 plug-in that sends the current selection to a
+# locally running IOPaint server (LaMa etc.) and inserts the result as a
+# new layer. Deep Erase style, but the heavy lifting lives in IOPaint:
+#
+#   GIMP plug-in (thin client, stdlib only)
+#     -> HTTP  http://127.0.0.1:9090/api/v1/inpaint
+#     -> IOPaint server (its own venv, started with a configurable command)
+#
+# The plug-in never imports torch/scipy/PIL, so the Python environment of
+# IOPaint (venv, system, docker, ...) is fully decoupled from GIMP's own
+# bundled Python. If the server is not running, the plug-in can start it
+# with the "start command" from the settings dialog, e.g.:
+#
+#   /Users/you/Documents/iopaint_venv/bin/iopaint start --model=lama --device=mps --port=9090
+#
+# NOTE: keep this file pure ASCII. Non-ASCII bytes in a GIMP Python
+# plug-in have been observed to make GIMP silently drop the plug-in on
+# some platforms (documented by the Deep Erase project).
+#
+# License: GPL-3.0-or-later.
+
+import base64
+import json
+import os
+import shlex
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+
+# ---------------------------------------------------------------------------
+# GIMP imports are guarded so that the pure-stdlib client logic below can
+# be imported and unit-tested outside GIMP (see tests/).
+# ---------------------------------------------------------------------------
+GIMP_AVAILABLE = False
+try:
+    import gi
+
+    gi.require_version("Gimp", "3.0")
+    from gi.repository import Gimp
+
+    gi.require_version("Gegl", "0.4")
+    from gi.repository import Gegl
+    from gi.repository import Gio
+    from gi.repository import GLib
+    from gi.repository import GObject
+
+    GIMP_AVAILABLE = True
+except Exception:  # pragma: no cover - outside GIMP there is no typelib
+    Gimp = None
+    Gegl = None
+    Gio = None
+    GLib = None
+    GObject = None
+
+PLUGIN_ID = "iopaint-bridge"
+PLUGIN_VERSION = "1.0.1"
+PROC_ERASE = "plug-in-iopaint-bridge-erase"
+PROC_STOP = "plug-in-iopaint-bridge-stop-server"
+
+DEFAULT_SERVER_URL = "http://127.0.0.1:9090"
+HD_STRATEGIES = ("Original", "Resize", "Crop")
+
+
+# ===========================================================================
+# Pure-stdlib IOPaint client / server management.
+# Nothing in this section touches GIMP, so it can be tested standalone.
+# ===========================================================================
+
+def state_dir():
+    """Directory for the pid file and the server log.
+
+    Prefers the GIMP config directory when running inside GIMP, falls
+    back to ~/.config/iopaint-bridge for standalone testing.
+    """
+    if GIMP_AVAILABLE:
+        try:
+            d = Gimp.directory()
+            if d:
+                return d
+        except Exception:
+            pass
+    return os.path.join(os.path.expanduser("~"), ".config", PLUGIN_ID)
+
+
+def pid_file_path():
+    return os.path.join(state_dir(), PLUGIN_ID + "-server.json")
+
+
+def log_file_path():
+    return os.path.join(state_dir(), PLUGIN_ID + "-server.log")
+
+
+def normalize_base_url(url):
+    url = (url or "").strip()
+    if not url:
+        url = DEFAULT_SERVER_URL
+    return url.rstrip("/")
+
+
+def http_get_json(url, timeout=3):
+    req = urllib.request.Request(url, headers={"Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        body = resp.read()
+    return json.loads(body.decode("utf-8"))
+
+
+def server_model(base_url, timeout=3):
+    """Return the current model name if an IOPaint server answers, else None."""
+    base = normalize_base_url(base_url)
+    try:
+        info = http_get_json(base + "/api/v1/model", timeout=timeout)
+        if isinstance(info, dict):
+            return str(info.get("name") or "unknown")
+    except Exception:
+        pass
+    try:
+        cfg = http_get_json(base + "/api/v1/server-config", timeout=timeout)
+        if isinstance(cfg, dict) and cfg:
+            return "unknown"
+    except Exception:
+        pass
+    return None
+
+
+def read_pid_record():
+    try:
+        with open(pid_file_path(), "r", encoding="utf-8") as f:
+            rec = json.load(f)
+        if isinstance(rec, dict) and "pid" in rec:
+            return rec
+    except Exception:
+        pass
+    return None
+
+
+def write_pid_record(pid, command, base_url):
+    os.makedirs(state_dir(), exist_ok=True)
+    rec = {
+        "pid": pid,
+        "command": command,
+        "server_url": base_url,
+        "started_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "plugin_version": PLUGIN_VERSION,
+    }
+    with open(pid_file_path(), "w", encoding="utf-8") as f:
+        json.dump(rec, f, indent=2)
+    return rec
+
+
+def process_command_line(pid):
+    """Best-effort command line of a pid (POSIX), '' when unknown."""
+    try:
+        out = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "command="],
+            capture_output=True, text=True, timeout=5,
+        )
+        return (out.stdout or "").strip()
+    except Exception:
+        return ""
+
+
+def pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def start_server(command, base_url, timeout_s=120, progress=None):
+    """Start IOPaint with the user-configured command and wait for it.
+
+    Returns (pid, model_name). Raises RuntimeError on failure.
+    The server is detached (new session) so it survives the plug-in
+    process, which exits after every run.
+    """
+    command = (command or "").strip()
+    if not command:
+        raise RuntimeError(
+            "IOPaint server is not running and no start command is set.\n"
+            "Start IOPaint yourself, or set the start command in the "
+            "plug-in dialog, e.g.:\n"
+            "/path/to/iopaint_venv/bin/iopaint start --model=lama "
+            "--device=mps --port=9090"
+        )
+    argv = shlex.split(os.path.expanduser(os.path.expandvars(command)))
+    if not argv:
+        raise RuntimeError("Start command is empty after parsing.")
+
+    # Scrub Python-related environment variables inherited from the
+    # host process. When this plug-in runs inside GIMP, GIMP sets
+    # PYTHONHOME to its own bundled Python (e.g. 3.14), which fatally
+    # breaks the venv interpreter of IOPaint (e.g. 3.10) at startup:
+    # it looks for its stdlib under GIMP's tree and dies with
+    # "No module named 'encodings'".
+    child_env = {
+        k: v for k, v in os.environ.items()
+        if k not in ("PYTHONHOME", "PYTHONPATH", "PYTHONEXECUTABLE")
+    }
+
+    os.makedirs(state_dir(), exist_ok=True)
+    log = open(log_file_path(), "ab")
+    try:
+        proc = subprocess.Popen(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+            close_fds=True,
+            cwd=os.path.expanduser("~"),
+            env=child_env,
+        )
+    finally:
+        log.close()
+
+    write_pid_record(proc.pid, command, base_url)
+
+    deadline = time.time() + max(5, int(timeout_s))
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            raise RuntimeError(
+                "IOPaint exited immediately with code %s.\n"
+                "See the server log: %s" % (proc.returncode, log_file_path())
+            )
+        model = server_model(base_url, timeout=2)
+        if model is not None:
+            return proc.pid, model
+        if progress:
+            progress("Waiting for IOPaint server to start...")
+        time.sleep(0.5)
+    raise RuntimeError(
+        "IOPaint did not answer within %s seconds.\n"
+        "See the server log: %s" % (timeout_s, log_file_path())
+    )
+
+
+def ensure_server(base_url, command, auto_start, timeout_s=120, progress=None):
+    """Return (model_name, started_pid_or_None)."""
+    base = normalize_base_url(base_url)
+    model = server_model(base, timeout=3)
+    if model is not None:
+        return model, None
+    if not auto_start:
+        raise RuntimeError(
+            "IOPaint server is not answering at %s and auto-start is off.\n"
+            "Start IOPaint first, or enable auto-start." % base
+        )
+    pid, model = start_server(command, base, timeout_s, progress=progress)
+    return model, pid
+
+
+def stop_server():
+    """Stop the server recorded in the pid file. Returns a message string."""
+    rec = read_pid_record()
+    if not rec:
+        return "No IOPaint server started by this plug-in was found."
+    pid = int(rec.get("pid", 0))
+    if pid <= 0 or not pid_alive(pid):
+        try:
+            os.remove(pid_file_path())
+        except OSError:
+            pass
+        return "Recorded server (pid %s) is no longer running." % pid
+    cmdline = process_command_line(pid)
+    if cmdline and "iopaint" not in cmdline.lower():
+        return (
+            "Refusing to stop pid %s: its command line does not look like "
+            "IOPaint (%s)." % (pid, cmdline)
+        )
+    try:
+        os.killpg(os.getpgid(pid), signal.SIGTERM)
+    except Exception:
+        os.kill(pid, signal.SIGTERM)
+    for _ in range(20):
+        if not pid_alive(pid):
+            break
+        time.sleep(0.25)
+    try:
+        os.remove(pid_file_path())
+    except OSError:
+        pass
+    return "IOPaint server (pid %s) stopped." % pid
+
+
+def inpaint(base_url, image_bytes, mask_bytes, hd_strategy="Crop",
+            timeout_s=900):
+    """POST image+mask (PNG bytes) to IOPaint, return result image bytes."""
+    if hd_strategy not in HD_STRATEGIES:
+        hd_strategy = "Crop"
+    payload = {
+        "image": base64.b64encode(image_bytes).decode("ascii"),
+        "mask": base64.b64encode(mask_bytes).decode("ascii"),
+        "hd_strategy": hd_strategy,
+        "hd_strategy_crop_margin": 128,
+        "hd_strategy_crop_trigger_size": 800,
+        "hd_strategy_resize_limit": 1280,
+    }
+    data = json.dumps(payload).encode("utf-8")
+    url = normalize_base_url(base_url) + "/api/v1/inpaint"
+    req = urllib.request.Request(
+        url, data=data, headers={"Content-Type": "application/json"}
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            return resp.read()
+    except urllib.error.HTTPError as e:
+        detail = ""
+        try:
+            detail = e.read().decode("utf-8", "replace")[:500]
+        except Exception:
+            pass
+        raise RuntimeError("IOPaint returned HTTP %s. %s" % (e.code, detail))
+    except urllib.error.URLError as e:
+        raise RuntimeError("Could not reach IOPaint at %s: %s" % (url, e))
+
+
+# ===========================================================================
+# GIMP side. Only defined when the Gimp typelib is present.
+# ===========================================================================
+
+if GIMP_AVAILABLE:
+
+    def safe_export(image, drawables, gio_file):
+        """Export the image to gio_file, tolerating file_save signatures
+        that differ between GIMP 3.x bindings."""
+        attempts = [
+            (Gimp.RunMode.NONINTERACTIVE, image, gio_file),
+            (Gimp.RunMode.NONINTERACTIVE, image, drawables, gio_file),
+            (Gimp.RunMode.NONINTERACTIVE, image, gio_file, drawables),
+        ]
+        last_err = None
+        for args in attempts:
+            try:
+                Gimp.file_save(*args)
+                return
+            except TypeError as e:
+                last_err = e
+        raise RuntimeError("Could not export image: %s" % last_err)
+
+    def selection_is_empty(image):
+        try:
+            return Gimp.Selection.is_empty(image)
+        except AttributeError:
+            return image.get_selection().is_empty()
+
+    def selection_save(image):
+        try:
+            return Gimp.Selection.save(image)
+        except AttributeError:
+            return image.selection_save()
+
+    def selection_none(image):
+        try:
+            Gimp.Selection.none(image)
+        except AttributeError:
+            image.select_none()
+
+    def selection_load(image, channel):
+        try:
+            Gimp.Selection.load(channel)
+        except AttributeError:
+            image.select_item(Gimp.ChannelOps.REPLACE, channel)
+
+    def insert_layer(image, layer, parent, position):
+        try:
+            image.insert_layer(layer, parent, position)
+        except AttributeError:
+            image.add_layer(layer, position)
+
+    def erase_run(procedure, run_mode, image, drawables, config, data):
+        temp_files = []
+        context_pushed = False
+        undo_open = False
+        saved_sel = None
+        temp_mask_layer = None
+        try:
+            if len(drawables) != 1:
+                Gimp.message("IOPaint Bridge: select exactly one active layer.")
+                return procedure.new_return_values(
+                    Gimp.PDBStatusType.CALLING_ERROR, GLib.Error())
+
+            gi.require_version("GimpUi", "3.0")
+            from gi.repository import GimpUi
+
+            GimpUi.init(PLUGIN_ID)
+
+            # The settings dialog comes first, before the selection
+            # check, so the plug-in can be configured on first use
+            # without preparing a selection.
+            if run_mode == Gimp.RunMode.INTERACTIVE:
+                dialog = GimpUi.ProcedureDialog.new(procedure, config)
+                dialog.fill(None)
+                if not dialog.run():
+                    dialog.destroy()
+                    return procedure.new_return_values(
+                        Gimp.PDBStatusType.CANCEL, GLib.Error())
+                dialog.destroy()
+
+            if selection_is_empty(image):
+                Gimp.message(
+                    "IOPaint Bridge: nothing is selected. Select the area "
+                    "to erase first (a little margin helps).")
+                return procedure.new_return_values(
+                    Gimp.PDBStatusType.CALLING_ERROR, GLib.Error())
+
+            server_url = config.get_property("server-url")
+            start_command = config.get_property("start-command")
+            auto_start = config.get_property("auto-start")
+            stop_after = config.get_property("stop-server-after")
+            startup_timeout = config.get_property("startup-timeout")
+            request_timeout = config.get_property("request-timeout")
+            hd_strategy = config.get_property("hd-strategy")
+
+            Gimp.progress_init("IOPaint Bridge...")
+            image.undo_group_start()
+            undo_open = True
+            Gimp.context_push()
+            context_pushed = True
+
+            tmp_dir = tempfile.gettempdir()
+            suffix = "_%s.png" % os.getpid()
+            path_in = os.path.join(tmp_dir, PLUGIN_ID + "_in" + suffix)
+            path_mask = os.path.join(tmp_dir, PLUGIN_ID + "_mask" + suffix)
+            path_out = os.path.join(tmp_dir, PLUGIN_ID + "_out" + suffix)
+            temp_files.extend([path_in, path_mask, path_out])
+            file_in = Gio.File.new_for_path(path_in)
+            file_mask = Gio.File.new_for_path(path_mask)
+            file_out = Gio.File.new_for_path(path_out)
+
+            try:
+                # --- Export the source image (visible composite) --------
+                Gimp.progress_set_text("IOPaint Bridge: exporting image...")
+                saved_sel = selection_save(image)
+                selection_none(image)
+                safe_export(image, drawables, file_in)
+
+                # --- Build the mask: black canvas, white selection ------
+                Gimp.progress_set_text("IOPaint Bridge: building mask...")
+                base_type = image.get_base_type()
+                layer_type = (Gimp.ImageType.RGBA_IMAGE
+                              if base_type == Gimp.ImageBaseType.RGB
+                              else Gimp.ImageType.GRAYA_IMAGE)
+                temp_mask_layer = Gimp.Layer.new(
+                    image, "iopaint_bridge_temp_mask",
+                    image.get_width(), image.get_height(),
+                    layer_type, 100.0, Gimp.LayerMode.NORMAL)
+                insert_layer(image, temp_mask_layer, None, 0)
+
+                Gimp.context_set_background(Gegl.Color.new("black"))
+                temp_mask_layer.edit_fill(Gimp.FillType.BACKGROUND)
+
+                selection_load(image, saved_sel)
+                Gimp.context_set_background(Gegl.Color.new("white"))
+                temp_mask_layer.edit_fill(Gimp.FillType.BACKGROUND)
+                selection_none(image)
+
+                safe_export(image, [temp_mask_layer], file_mask)
+            finally:
+                if temp_mask_layer is not None and image.is_valid():
+                    try:
+                        image.remove_layer(temp_mask_layer)
+                    except Exception:
+                        pass
+                if saved_sel is not None and image.is_valid():
+                    try:
+                        image.remove_channel(saved_sel)
+                    except Exception:
+                        pass
+
+            # --- Make sure the IOPaint server is up ----------------------
+            Gimp.progress_set_text("IOPaint Bridge: contacting server...")
+            model, started_pid = ensure_server(
+                server_url, start_command, auto_start,
+                timeout_s=startup_timeout,
+                progress=Gimp.progress_set_text)
+
+            # --- Run the inpainting --------------------------------------
+            Gimp.progress_set_text(
+                "IOPaint Bridge: inpainting with %s..." % model)
+            with open(path_in, "rb") as f:
+                image_bytes = f.read()
+            with open(path_mask, "rb") as f:
+                mask_bytes = f.read()
+            result_bytes = inpaint(
+                server_url, image_bytes, mask_bytes,
+                hd_strategy=hd_strategy, timeout_s=request_timeout)
+            with open(path_out, "wb") as f:
+                f.write(result_bytes)
+
+            # --- Insert the result as a new layer -------------------------
+            Gimp.progress_set_text("IOPaint Bridge: inserting result...")
+            new_layers = Gimp.file_load_layers(
+                Gimp.RunMode.NONINTERACTIVE, image, file_out)
+            for layer in new_layers:
+                insert_layer(image, layer, None, 0)
+                layer.set_name("IOPaint Bridge Result (%s)" % model)
+
+            if stop_after and started_pid is not None:
+                stop_server()
+
+            Gimp.displays_flush()
+            return procedure.new_return_values(
+                Gimp.PDBStatusType.SUCCESS, GLib.Error())
+
+        except Exception as e:
+            Gimp.message("IOPaint Bridge error: %s" % e)
+            return procedure.new_return_values(
+                Gimp.PDBStatusType.EXECUTION_ERROR, GLib.Error())
+        finally:
+            for p in temp_files:
+                if p and os.path.isfile(p):
+                    try:
+                        os.remove(p)
+                    except OSError:
+                        pass
+            if context_pushed:
+                try:
+                    Gimp.context_pop()
+                except Exception:
+                    pass
+            if undo_open:
+                try:
+                    image.undo_group_end()
+                except Exception:
+                    pass
+            try:
+                Gimp.progress_end()
+            except Exception:
+                pass
+
+    def stop_run(procedure, run_mode, config, data):
+        try:
+            msg = stop_server()
+        except Exception as e:
+            msg = "IOPaint Bridge: could not stop server: %s" % e
+        Gimp.message(msg)
+        return procedure.new_return_values(
+            Gimp.PDBStatusType.SUCCESS, GLib.Error())
+
+    class IOPaintBridge(Gimp.PlugIn):
+        def do_set_i18n(self, procname):
+            return True, "gimp30-python", None
+
+        def do_query_procedures(self):
+            return [PROC_ERASE, PROC_STOP]
+
+        def do_create_procedure(self, name):
+            Gegl.init(None)
+            if name == PROC_STOP:
+                procedure = Gimp.Procedure.new(
+                    self, name, Gimp.PDBProcType.PLUGIN, stop_run, None)
+                procedure.set_documentation(
+                    "Stop the IOPaint server started by IOPaint Bridge",
+                    "Stops the IOPaint server process that IOPaint "
+                    "Bridge started (recorded in its pid file).",
+                    name)
+                procedure.set_menu_label("IOPaint Bridge: Stop Server")
+                procedure.set_attribution(
+                    "IOPaint Bridge", "IOPaint Bridge", "2026")
+                procedure.add_menu_path("<Image>/Filters/Enhance")
+                return procedure
+
+            procedure = Gimp.ImageProcedure.new(
+                self, name, Gimp.PDBProcType.PLUGIN, erase_run, None)
+            procedure.set_image_types("RGB*")
+            procedure.set_sensitivity_mask(
+                Gimp.ProcedureSensitivityMask.DRAWABLE
+                | Gimp.ProcedureSensitivityMask.DRAWABLES)
+            procedure.set_documentation(
+                "Erase the selection with a local IOPaint server",
+                "Sends the image and the selection as a mask to a "
+                "locally running IOPaint server (LaMa etc.) and inserts "
+                "the inpainted result as a new layer. The server runs "
+                "in its own Python environment; if it is not running, "
+                "the start command from the settings is used.",
+                name)
+            procedure.set_menu_label("IOPaint Bridge Erase...")
+            procedure.set_attribution(
+                "IOPaint Bridge", "IOPaint Bridge", "2026")
+            procedure.add_menu_path("<Image>/Filters/Enhance")
+
+            procedure.add_string_argument(
+                "server-url", "Server _URL",
+                "Base URL of the IOPaint server",
+                DEFAULT_SERVER_URL, GObject.ParamFlags.READWRITE)
+            procedure.add_string_argument(
+                "start-command", "_Start command",
+                "Full command used to start IOPaint when the server "
+                "is not running. Example: "
+                "/path/to/iopaint_venv/bin/iopaint start --model=lama "
+                "--device=mps --port=9090",
+                "", GObject.ParamFlags.READWRITE)
+            procedure.add_boolean_argument(
+                "auto-start", "_Auto-start server",
+                "Start IOPaint with the start command when the server "
+                "is not answering",
+                True, GObject.ParamFlags.READWRITE)
+            procedure.add_boolean_argument(
+                "stop-server-after", "Stop server _after run",
+                "Stop the server again after this run (only when this "
+                "plug-in started it)",
+                False, GObject.ParamFlags.READWRITE)
+            procedure.add_int_argument(
+                "startup-timeout", "Startup _timeout (seconds)",
+                "How long to wait for the server to come up",
+                5, 600, 120, GObject.ParamFlags.READWRITE)
+            procedure.add_int_argument(
+                "request-timeout", "Inpaint timeout (_seconds)",
+                "How long to wait for the inpainting result",
+                10, 3600, 900, GObject.ParamFlags.READWRITE)
+            procedure.add_string_argument(
+                "hd-strategy", "_HD strategy",
+                "IOPaint HD strategy for erase models: "
+                "Original, Resize or Crop",
+                "Crop", GObject.ParamFlags.READWRITE)
+            return procedure
+
+    if __name__ == "__main__":
+        Gimp.main(IOPaintBridge.__gtype__, sys.argv)
