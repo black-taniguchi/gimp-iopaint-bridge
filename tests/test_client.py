@@ -132,6 +132,60 @@ except Exception:
 else:
     check("watchdog: exits after cleanup", True)
 
+# 9. PNG ICC profile transplant: the result PNG must carry the
+# source image's profile so GIMP does not color-convert its values
+# when loading it back as a layer.
+import struct as _struct
+import zlib as _zlib
+
+
+def _mk_chunk(ctype, data):
+    return (_struct.pack(">I", len(data)) + ctype + data
+            + _struct.pack(">I", _zlib.crc32(ctype + data) & 0xFFFFFFFF))
+
+
+def _mk_png(extra_chunks):
+    ihdr = _mk_chunk(b"IHDR",
+                     _struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+    idat = _mk_chunk(b"IDAT", _zlib.compress(b"\x00\x00\x00\x00"))
+    iend = _mk_chunk(b"IEND", b"")
+    return (b"\x89PNG\r\n\x1a\n" + ihdr + b"".join(extra_chunks)
+            + idat + iend)
+
+
+_iccp_data = b"FakeProfile\x00\x00" + _zlib.compress(b"FAKE-ICC-BYTES")
+_png_dir = tempfile.mkdtemp(prefix="iopaint_bridge_png_")
+_src_png = os.path.join(_png_dir, "src.png")
+_dst_png = os.path.join(_png_dir, "dst.png")
+with open(_src_png, "wb") as f:
+    f.write(_mk_png([_mk_chunk(b"iCCP", _iccp_data)]))
+with open(_dst_png, "wb") as f:
+    f.write(_mk_png([]))
+check("png transplant: reports success",
+      ib.transplant_png_profile(_src_png, _dst_png) is True)
+with open(_dst_png, "rb") as f:
+    _chunks = ib._png_chunks(f.read())
+check("png transplant: iCCP inserted verbatim",
+      _chunks is not None
+      and any(c == b"iCCP" and raw[8:-4] == _iccp_data
+              for c, raw in _chunks))
+check("png transplant: IHDR first, IDAT preserved",
+      _chunks is not None and _chunks[0][0] == b"IHDR"
+      and any(c == b"IDAT" for c, raw in _chunks))
+with open(_src_png, "wb") as f:
+    f.write(_mk_png([]))
+with open(_dst_png, "wb") as f:
+    f.write(_mk_png([]))
+_before = open(_dst_png, "rb").read()
+check("png transplant: no profile in source -> False",
+      ib.transplant_png_profile(_src_png, _dst_png) is False)
+check("png transplant: destination untouched on no-op",
+      open(_dst_png, "rb").read() == _before)
+with open(_dst_png, "wb") as f:
+    f.write(b"not a png at all")
+check("png transplant: non-PNG destination -> False",
+      ib.transplant_png_profile(_src_png, _dst_png) is False)
+
 print()
 if failures:
     print("FAILURES:", failures)

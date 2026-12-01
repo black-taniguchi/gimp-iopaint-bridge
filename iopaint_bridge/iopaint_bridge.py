@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-# Version: 1.8.1
+# Version: 1.9.0
 #
 # IOPaint Bridge - a GIMP 3 plug-in that sends the current selection to a
 # locally running IOPaint server (LaMa etc.) and inserts the result as a
@@ -28,6 +28,7 @@ import json
 import os
 import shlex
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -61,7 +62,7 @@ except Exception:  # pragma: no cover - outside GIMP there is no typelib
     GObject = None
 
 PLUGIN_ID = "iopaint-bridge"
-PLUGIN_VERSION = "1.8.1"
+PLUGIN_VERSION = "1.9.0"
 PROC_ERASE = "plug-in-iopaint-bridge-erase"
 PROC_STOP = "plug-in-iopaint-bridge-stop-server"
 
@@ -403,6 +404,79 @@ def inpaint(base_url, image_bytes, mask_bytes, hd_strategy="Crop",
         raise RuntimeError("IOPaint returned HTTP %s. %s" % (e.code, detail))
     except urllib.error.URLError as e:
         raise RuntimeError("Could not reach IOPaint at %s: %s" % (url, e))
+
+
+def _png_chunks(data):
+    """Split PNG bytes into (chunk_type, raw_chunk) pairs, or None
+    when the data is not a well-formed PNG stream."""
+    if len(data) < 8 or data[:8] != b"\x89PNG\r\n\x1a\n":
+        return None
+    chunks = []
+    pos = 8
+    while pos + 8 <= len(data):
+        length = struct.unpack(">I", data[pos:pos + 4])[0]
+        ctype = data[pos + 4:pos + 8]
+        end = pos + 8 + length + 4
+        if end > len(data):
+            return None
+        chunks.append((ctype, data[pos:end]))
+        pos = end
+        if ctype == b"IEND":
+            break
+    return chunks
+
+
+def transplant_png_profile(src_path, dst_path):
+    """Copy the ICC profile (iCCP chunk) of src_path's PNG into
+    dst_path's PNG, replacing any profile the destination already
+    has. Returns True when a profile was transplanted.
+
+    Why: GIMP exports the source image with its ICC profile (e.g.
+    Display P3) embedded and the pixel values untouched. IOPaint
+    (PIL) ignores the profile and returns an UNTAGGED PNG whose
+    values are still in the source's value space. When GIMP then
+    loads that untagged result as a layer, it assumes sRGB and
+    color-converts the values into the image's profile -- measured
+    on a sky erase as red +17 levels and saturation -0.05 inside
+    the fill, while the same erase through the IOPaint web UI (a
+    true sRGB pipeline) stays clean. Stamping the result with the
+    source's own profile makes GIMP read the values back with the
+    same interpretation it wrote them with, so no conversion
+    happens. The chunk is copied verbatim, so its CRC stays valid.
+    """
+    try:
+        with open(src_path, "rb") as f:
+            src_chunks = _png_chunks(f.read())
+        if not src_chunks:
+            return False
+        iccp = None
+        for ctype, raw in src_chunks:
+            if ctype == b"iCCP":
+                iccp = raw
+                break
+        if iccp is None:
+            return False
+        with open(dst_path, "rb") as f:
+            dst_data = f.read()
+        dst_chunks = _png_chunks(dst_data)
+        if not dst_chunks:
+            return False
+        out = [dst_data[:8]]
+        inserted = False
+        for ctype, raw in dst_chunks:
+            if ctype == b"iCCP":
+                continue  # replaced by the transplanted profile
+            out.append(raw)
+            if ctype == b"IHDR" and not inserted:
+                out.append(iccp)
+                inserted = True
+        if not inserted:
+            return False
+        with open(dst_path, "wb") as f:
+            f.write(b"".join(out))
+        return True
+    except Exception:
+        return False
 
 
 # ===========================================================================
@@ -817,6 +891,13 @@ if GIMP_AVAILABLE:
                 resize_limit=resize_limit, timeout_s=request_timeout)
             with open(path_out, "wb") as f:
                 f.write(result_bytes)
+            # IOPaint returns an untagged PNG whose values are still
+            # in the exported image's value space. Stamp it with the
+            # exported image's ICC profile so GIMP loads the result
+            # layer without color-converting the values (see
+            # transplant_png_profile). Best-effort: a no-op for
+            # profile-less sources and non-PNG results.
+            transplant_png_profile(path_in, path_out)
 
             # --- Insert the result as a new layer -------------------------
             Gimp.progress_set_text("IOPaint Bridge: inserting result...")
