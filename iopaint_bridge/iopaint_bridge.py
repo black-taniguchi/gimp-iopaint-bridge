@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
+# Version: 1.4.1
 #
 # IOPaint Bridge - a GIMP 3 plug-in that sends the current selection to a
 # locally running IOPaint server (LaMa etc.) and inserts the result as a
@@ -60,7 +61,7 @@ except Exception:  # pragma: no cover - outside GIMP there is no typelib
     GObject = None
 
 PLUGIN_ID = "iopaint-bridge"
-PLUGIN_VERSION = "1.4.0"
+PLUGIN_VERSION = "1.4.1"
 PROC_ERASE = "plug-in-iopaint-bridge-erase"
 PROC_STOP = "plug-in-iopaint-bridge-stop-server"
 
@@ -470,19 +471,31 @@ if GIMP_AVAILABLE:
         channel, so only the erased area comes from IOPaint and every
         other pixel stays exactly the original. This confines any
         color-profile round-trip shift to the erased area."""
+        added = False
         try:
             mask = layer.create_mask(Gimp.AddMaskType.CHANNEL, channel)
             layer.add_mask(mask)
-            return
+            added = True
         except Exception:
             pass
-        try:
-            selection_load(image, channel)
-            mask = layer.create_mask(Gimp.AddMaskType.SELECTION)
-            layer.add_mask(mask)
-            selection_none(image)
-        except Exception:
-            pass
+        if not added:
+            try:
+                selection_load(image, channel)
+                mask = layer.create_mask(Gimp.AddMaskType.SELECTION)
+                layer.add_mask(mask)
+                selection_none(image)
+                added = True
+            except Exception:
+                pass
+        if added:
+            # GIMP makes a freshly created mask the active drawable
+            # ("edit mask" state). A grayscale mask as the active
+            # drawable disables RGB-only plug-ins -- including this
+            # one -- so hand editing back to the layer itself.
+            try:
+                layer.set_edit_mask(False)
+            except Exception:
+                pass
 
     def erase_run(procedure, run_mode, image, drawables, config, data):
         temp_files = []
@@ -620,6 +633,13 @@ if GIMP_AVAILABLE:
                     add_result_mask(image, layer, saved_sel)
                 if result_opacity < 100:
                     set_layer_opacity(layer, result_opacity)
+            if new_layers:
+                # Make sure the result layer (not its mask) is the
+                # active drawable when the plug-in finishes.
+                try:
+                    image.set_selected_layers(list(new_layers))
+                except Exception:
+                    pass
 
             if keep_mask and saved_sel is not None and image.is_valid():
                 # Restore the selection from the kept mask channel so
