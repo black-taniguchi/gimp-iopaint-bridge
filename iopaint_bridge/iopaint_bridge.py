@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-# Version: 1.6.2
+# Version: 1.7.0
 #
 # IOPaint Bridge - a GIMP 3 plug-in that sends the current selection to a
 # locally running IOPaint server (LaMa etc.) and inserts the result as a
@@ -61,7 +61,7 @@ except Exception:  # pragma: no cover - outside GIMP there is no typelib
     GObject = None
 
 PLUGIN_ID = "iopaint-bridge"
-PLUGIN_VERSION = "1.6.2"
+PLUGIN_VERSION = "1.7.0"
 PROC_ERASE = "plug-in-iopaint-bridge-erase"
 PROC_STOP = "plug-in-iopaint-bridge-stop-server"
 
@@ -479,6 +479,29 @@ if GIMP_AVAILABLE:
         except Exception:
             pass
 
+    def grain_layer(layer, amount):
+        """Add subtle monochrome grain (gegl:noise-rgb) to the result
+        layer so the smooth fill carries the same texture as the
+        surrounding photo; the layer mask confines it to the erased
+        band. The amount is the GEGL value: the applied noise's
+        standard deviation is amount/2 of the full channel range.
+        Best effort, like the other finish steps."""
+        try:
+            filt = Gimp.DrawableFilter.new(
+                layer, "gegl:noise-rgb", "IOPaint Bridge grain")
+            config = filt.get_config()
+            config.set_property("correlated", False)
+            config.set_property("independent", False)
+            config.set_property("linear", False)
+            config.set_property("gaussian", True)
+            config.set_property("red", float(amount))
+            config.set_property("green", float(amount))
+            config.set_property("blue", float(amount))
+            config.set_property("alpha", 0.0)
+            layer.merge_filter(filt)
+        except Exception:
+            pass
+
     def feather_result_mask(layer, px):
         """Gaussian-blur the result layer's mask so the boundary
         between the inpainted fill and the original cross-fades
@@ -623,6 +646,7 @@ if GIMP_AVAILABLE:
             keep_mask = config.get_property("keep-mask")
             mask_feather = config.get_property("result-mask-feather")
             finish_blur = config.get_property("finish-blur")
+            finish_grain = config.get_property("finish-grain")
 
             Gimp.progress_init("IOPaint Bridge...")
             image.undo_group_start()
@@ -724,6 +748,10 @@ if GIMP_AVAILABLE:
                 if not masked and saved_sel is not None:
                     add_result_mask(image, layer, saved_sel,
                                     feather_px=mask_feather)
+                if finish_grain and finish_grain > 0:
+                    # Grain goes on last, after any finish blur, so
+                    # the blur cannot smooth it away again.
+                    grain_layer(layer, finish_grain)
                 if result_opacity < 100:
                     set_layer_opacity(layer, result_opacity)
             if keep_mask and saved_sel is not None and image.is_valid():
@@ -912,6 +940,14 @@ if GIMP_AVAILABLE:
                 "flat fill mixes with the real surroundings across "
                 "the whole erased band (0 = off)",
                 0, 500, 0, GObject.ParamFlags.READWRITE)
+            procedure.add_double_argument(
+                "finish-grain", "Finish _grain",
+                "Monochrome RGB noise added to the result layer so "
+                "the smooth fill matches the photo's grain; the "
+                "noise standard deviation is half this value of the "
+                "full channel range (0 = off; a clean daylight sky "
+                "is around 0.01, a high-ISO photo much more)",
+                0.0, 1.0, 0.0, GObject.ParamFlags.READWRITE)
             procedure.add_boolean_argument(
                 "keep-mask", "_Keep mask as channel",
                 "Keep the selection as a named channel "

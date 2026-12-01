@@ -68,6 +68,7 @@ remembered by GIMP.
 | Result layer opacity (%) | `100` — below 100, the erase blends with the original |
 | Result mask feather (px) | `0` — Gaussian blur on the result layer's mask; softens the fill boundary on smooth gradients such as sky |
 | Finish blur (px) | `0` — blurs the result layer itself and grows its layer mask by the same amount, so the flat fill mixes with the real surroundings across the whole erased band, not just at the edge |
+| Finish grain | `0` — monochrome RGB noise added to the result layer so the smooth fill matches the photo's grain (noise standard deviation = half the value, as a fraction of the full channel range; a clean daylight sky is around 0.01) |
 | Keep mask as channel | off — keeps the selection as a named channel (`IOPaint Bridge Mask ...`) and restores the selection after the run, so the same area can be re-run or adjusted |
 
 The result layer always carries a layer mask built from the erase mask: only the erased area comes from IOPaint, and every other pixel remains exactly the original. This also confines any color-profile round-trip shift (e.g. Display P3 photos) to the erased area.
