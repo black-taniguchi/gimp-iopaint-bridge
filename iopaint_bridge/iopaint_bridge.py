@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-# Version: 1.7.0
+# Version: 1.7.1
 #
 # IOPaint Bridge - a GIMP 3 plug-in that sends the current selection to a
 # locally running IOPaint server (LaMa etc.) and inserts the result as a
@@ -61,7 +61,7 @@ except Exception:  # pragma: no cover - outside GIMP there is no typelib
     GObject = None
 
 PLUGIN_ID = "iopaint-bridge"
-PLUGIN_VERSION = "1.7.0"
+PLUGIN_VERSION = "1.7.1"
 PROC_ERASE = "plug-in-iopaint-bridge-erase"
 PROC_STOP = "plug-in-iopaint-bridge-stop-server"
 
@@ -467,8 +467,8 @@ if GIMP_AVAILABLE:
             pass
 
     def blur_drawable(drawable, px, name):
-        """Gaussian-blur a drawable via a GEGL filter. Best effort:
-        silently does nothing if the filter API is unavailable."""
+        """Gaussian-blur a drawable via a GEGL filter.
+        Returns True when the filter was merged."""
         try:
             filt = Gimp.DrawableFilter.new(
                 drawable, "gegl:gaussian-blur", name)
@@ -476,8 +476,9 @@ if GIMP_AVAILABLE:
             config.set_property("std-dev-x", float(px))
             config.set_property("std-dev-y", float(px))
             drawable.merge_filter(filt)
+            return True
         except Exception:
-            pass
+            return False
 
     def grain_layer(layer, amount):
         """Add subtle monochrome grain (gegl:noise-rgb) to the result
@@ -485,7 +486,7 @@ if GIMP_AVAILABLE:
         surrounding photo; the layer mask confines it to the erased
         band. The amount is the GEGL value: the applied noise's
         standard deviation is amount/2 of the full channel range.
-        Best effort, like the other finish steps."""
+        Returns True when the filter was merged."""
         try:
             filt = Gimp.DrawableFilter.new(
                 layer, "gegl:noise-rgb", "IOPaint Bridge grain")
@@ -499,8 +500,9 @@ if GIMP_AVAILABLE:
             config.set_property("blue", float(amount))
             config.set_property("alpha", 0.0)
             layer.merge_filter(filt)
+            return True
         except Exception:
-            pass
+            return False
 
     def feather_result_mask(layer, px):
         """Gaussian-blur the result layer's mask so the boundary
@@ -516,52 +518,35 @@ if GIMP_AVAILABLE:
 
     def add_result_mask_grown(image, layer, channel, grow_px,
                               feather_px=0):
-        """Like add_result_mask, but the mask is taken from the erase
-        selection grown by grow_px, via a selection-based layer mask
-        so that no extra channel is ever created (a saved channel can
-        end up as the active drawable and grey out RGB plug-ins).
+        """Like add_result_mask, but the mask is built from a copy of
+        the erase channel grown by grow_px, using the same
+        channel-based mask creation as the plain path (the
+        selection-based variant proved unreliable). The temporary
+        grown channel is removed again before this returns, well
+        before the end-of-run active-drawable restoration.
         Returns True on success."""
+        grown = None
         try:
-            add_type = None
-            for name in ("SELECTION", "FROM_SELECTION"):
-                add_type = getattr(Gimp.AddMaskType, name, None)
-                if add_type is not None:
-                    break
-            if add_type is None:
-                return False
             selection_load(image, channel)
             try:
                 Gimp.Selection.grow(image, grow_px)
             except Exception:
                 selection_none(image)
                 return False
-            mask = None
-            for make in (
-                lambda: layer.create_mask(add_type),
-                lambda: image.create_mask(layer, add_type, None),
-            ):
-                try:
-                    mask = make()
-                except Exception:
-                    mask = None
-                if mask is not None:
-                    break
+            grown = selection_save(image)
             selection_none(image)
-            if mask is None:
+            if grown is None:
                 return False
-            try:
-                layer.add_mask(mask)
-            except Exception:
-                return False
-            if feather_px and feather_px > 0:
-                feather_result_mask(layer, feather_px)
-            try:
-                layer.set_edit_mask(False)
-            except Exception:
-                pass
-            return True
+            return add_result_mask(image, layer, grown,
+                                   feather_px=feather_px)
         except Exception:
             return False
+        finally:
+            if grown is not None:
+                try:
+                    image.remove_channel(grown)
+                except Exception:
+                    pass
 
     def add_result_mask(image, layer, channel, feather_px=0):
         """Give the result layer a layer mask built from the erase mask
@@ -595,9 +580,11 @@ if GIMP_AVAILABLE:
                 pass
             if feather_px and feather_px > 0:
                 feather_result_mask(layer, feather_px)
+        return added
 
     def erase_run(procedure, run_mode, image, drawables, config, data):
         temp_files = []
+        warnings = []
         context_pushed = False
         undo_open = False
         saved_sel = None
@@ -737,21 +724,26 @@ if GIMP_AVAILABLE:
                     # grown by the same amount, so the flat fill and
                     # the real surroundings mix inside the layer
                     # across the whole band, not just at its edge.
-                    blur_drawable(layer, finish_blur,
-                                  "IOPaint Bridge finish blur")
+                    if not blur_drawable(layer, finish_blur,
+                                         "IOPaint Bridge finish blur"):
+                        warnings.append("finish blur did not apply")
                 masked = False
                 if (finish_blur and finish_blur > 0
                         and saved_sel is not None):
                     masked = add_result_mask_grown(
                         image, layer, saved_sel, finish_blur,
                         feather_px=mask_feather)
+                    if not masked:
+                        warnings.append(
+                            "grown mask failed; plain mask used")
                 if not masked and saved_sel is not None:
                     add_result_mask(image, layer, saved_sel,
                                     feather_px=mask_feather)
                 if finish_grain and finish_grain > 0:
                     # Grain goes on last, after any finish blur, so
                     # the blur cannot smooth it away again.
-                    grain_layer(layer, finish_grain)
+                    if not grain_layer(layer, finish_grain):
+                        warnings.append("grain did not apply")
                 if result_opacity < 100:
                     set_layer_opacity(layer, result_opacity)
             if keep_mask and saved_sel is not None and image.is_valid():
@@ -779,6 +771,12 @@ if GIMP_AVAILABLE:
 
             if stop_after and started_pid is not None:
                 stop_server()
+
+            if warnings:
+                # Finish steps used to fail silently, which made
+                # their results impossible to judge. Say so.
+                Gimp.message("IOPaint Bridge: "
+                             + "; ".join(dict.fromkeys(warnings)))
 
             Gimp.displays_flush()
             return procedure.new_return_values(
